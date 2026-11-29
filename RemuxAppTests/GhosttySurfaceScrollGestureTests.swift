@@ -25,6 +25,17 @@ final class GhosttySurfaceScrollGestureTests: XCTestCase {
         window.isHidden = true
     }
 
+    /// A fling that reached the virtual edge would bounce back and send steps the finger never asked for.
+    @MainActor
+    func testPhysicsViewLeavesTheSameFlickTravelOnBothSidesWhateverThePaneHeight() {
+        for height in [CGFloat(120), 760] {
+            let view = GhosttyScrollPhysicsView(frame: CGRect(x: 0, y: 0, width: 300, height: height))
+            view.synchronizeVirtualContent()
+            XCTAssertEqual(view.centeredContentOffsetY, 100_000)
+            XCTAssertEqual(view.contentSize.height - height - view.centeredContentOffsetY, 100_000)
+        }
+    }
+
     func testPaneScrollGeometryRejectsUnsizedDisplayViewport() {
         XCTAssertNil(GhosttyPaneScrollGeometry.displayViewportSize(for: .zero))
         XCTAssertNil(GhosttyPaneScrollGeometry.displayViewportSize(for: CGRect(x: 0, y: 0, width: 120, height: 0)))
@@ -136,7 +147,7 @@ final class GhosttySurfaceScrollGestureTests: XCTestCase {
     }
 
     func testZeroTranslationProducesNoScrollEvent() {
-        var gesture = GhosttyRouteForwardingScrollGesture()
+        var gesture = GhosttyRouteForwardingScrollGesture(preciseScale: 2)
 
         XCTAssertTrue(
             gesture.events(
@@ -146,7 +157,7 @@ final class GhosttySurfaceScrollGestureTests: XCTestCase {
     }
 
     func testFirstVerticalDragStartsPreciseScrollSession() {
-        var gesture = GhosttyRouteForwardingScrollGesture()
+        var gesture = GhosttyRouteForwardingScrollGesture(preciseScale: 2)
 
         let events = gesture.events(
             forTranslation: CGPoint(x: 0, y: 12)
@@ -170,13 +181,8 @@ final class GhosttySurfaceScrollGestureTests: XCTestCase {
         XCTAssertEqual(events.first?.deltaY, 12)
     }
 
-    func testDefaultPreciseScaleMatchesLongStandingValue() {
-        XCTAssertEqual(GhosttyRouteForwardingScrollGesture().preciseScale, 2)
-        XCTAssertEqual(GhosttyRouteForwardingScrollGesture.defaultPreciseScale, 2)
-    }
-
     func testSecondVerticalDragContinuesPreciseScrollSession() {
-        var gesture = GhosttyRouteForwardingScrollGesture()
+        var gesture = GhosttyRouteForwardingScrollGesture(preciseScale: 2)
 
         _ = gesture.events(
             forTranslation: CGPoint(x: 0, y: 12)
@@ -191,7 +197,7 @@ final class GhosttySurfaceScrollGestureTests: XCTestCase {
     }
 
     func testTinyVerticalDeltasAreAccumulatedUntilDispatchable() {
-        var gesture = GhosttyRouteForwardingScrollGesture()
+        var gesture = GhosttyRouteForwardingScrollGesture(preciseScale: 2)
 
         XCTAssertTrue(
             gesture.events(
@@ -276,7 +282,7 @@ final class GhosttySurfaceScrollGestureTests: XCTestCase {
     }
 
     func testEndedPhaseClosesActiveScrollSessionEvenWithZeroFinalDelta() {
-        var gesture = GhosttyRouteForwardingScrollGesture()
+        var gesture = GhosttyRouteForwardingScrollGesture(preciseScale: 2)
 
         _ = gesture.events(
             forTranslation: CGPoint(x: 0, y: 4)
@@ -292,7 +298,7 @@ final class GhosttySurfaceScrollGestureTests: XCTestCase {
     }
 
     func testCancelledPhaseClosesActiveScrollSessionWithFinalDelta() {
-        var gesture = GhosttyRouteForwardingScrollGesture()
+        var gesture = GhosttyRouteForwardingScrollGesture(preciseScale: 2)
 
         _ = gesture.events(
             forTranslation: CGPoint(x: 0, y: 4)
@@ -308,7 +314,7 @@ final class GhosttySurfaceScrollGestureTests: XCTestCase {
     }
 
     func testResetStartsNextVerticalScrollSessionFresh() {
-        var gesture = GhosttyRouteForwardingScrollGesture()
+        var gesture = GhosttyRouteForwardingScrollGesture(preciseScale: 2)
 
         _ = gesture.events(
             forTranslation: CGPoint(x: 0, y: 4)
@@ -407,6 +413,7 @@ final class GhosttySurfaceScrollGestureTests: XCTestCase {
             GhosttyPaneScrollGeometry.position(
                 forContentOffsetY: 125,
                 cellHeight: 10,
+                displayScale: 2,
                 state: state,
                 maxContentOffsetY: 800
             ),
@@ -426,10 +433,61 @@ final class GhosttySurfaceScrollGestureTests: XCTestCase {
             GhosttyPaneScrollGeometry.position(
                 forContentOffsetY: 900,
                 cellHeight: 10,
+                displayScale: 2,
                 state: state,
                 maxContentOffsetY: 800
             ),
             GhosttyPaneScrollPosition(row: 80, cellOffset: 0)
         )
+    }
+
+    /// The scroll view resting at its end, as after a fling back to the bottom, is the last row for every history
+    /// length. On a 3x phone with 53-pixel cells, dividing in points put the resting end at 1567.9999999999998 rows
+    /// for a 1568-row history, one row short.
+    func testPaneScrollGeometryRestingAtTheEndIsTheLastRow() {
+        for (scale, cellPixels) in [(CGFloat(3), CGFloat(53)), (2, 34), (3, 49)] {
+            let cellHeight = cellPixels / scale
+            for maxRow in UInt64(1)...2000 {
+                let state = GhosttySurfaceScrollState(total: maxRow + 44, offset: maxRow, len: 44, cellOffset: 0)
+                let maxOffset = CGFloat(maxRow) * cellHeight
+                // UIKit rests the scroll view on the device pixel nearest its end.
+                let resting = (maxOffset * scale).rounded() / scale
+                XCTAssertEqual(
+                    GhosttyPaneScrollGeometry.position(
+                        forContentOffsetY: resting,
+                        cellHeight: cellHeight,
+                        displayScale: scale,
+                        state: state,
+                        maxContentOffsetY: maxOffset
+                    ),
+                    GhosttyPaneScrollPosition(row: maxRow, cellOffset: 0),
+                    "\(maxRow) rows at \(scale)x with \(cellPixels)-pixel cells"
+                )
+            }
+        }
+    }
+
+    func testPaneScrollGeometryKeepsAPositionOnePixelAboveTheEnd() {
+        let cellHeight: CGFloat = 53.0 / 3
+        let state = GhosttySurfaceScrollState(total: 1612, offset: 1568, len: 44, cellOffset: 0)
+        let maxOffset = 1568 * cellHeight
+        let position = GhosttyPaneScrollGeometry.position(
+            forContentOffsetY: maxOffset - 1.0 / 3,
+            cellHeight: cellHeight,
+            displayScale: 3,
+            state: state,
+            maxContentOffsetY: maxOffset
+        )
+        XCTAssertEqual(position?.row, 1567)
+        XCTAssertEqual(position?.cellOffset ?? 0, 52.0 / 53, accuracy: 1e-12)
+    }
+
+    func testPaneScrollPositionOrdersTowardHistory() {
+        let position = GhosttyPaneScrollPosition(row: 12, cellOffset: 0.5)
+        XCTAssertTrue(GhosttyPaneScrollPosition(row: 11, cellOffset: 0.9).isOlder(than: position))
+        XCTAssertTrue(GhosttyPaneScrollPosition(row: 12, cellOffset: 0.25).isOlder(than: position))
+        XCTAssertFalse(position.isOlder(than: position))
+        XCTAssertFalse(GhosttyPaneScrollPosition(row: 12, cellOffset: 0.75).isOlder(than: position))
+        XCTAssertFalse(GhosttyPaneScrollPosition(row: 13, cellOffset: 0).isOlder(than: position))
     }
 }

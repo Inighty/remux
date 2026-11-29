@@ -211,6 +211,62 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         await session.shutdown()
     }
 
+    func testSelectionPreparesFirstFrameBeforeViewAttachment() async throws {
+        let fixture = try await makeNativeFixture(attach: false)
+        defer { fixture.window.isHidden = true }
+        let renderer = fixture.surface.renderer
+        renderer.setPresented(false)
+        renderer.suppressFirstPublicationForTesting = true
+
+        fixture.session.prepareForPaneSelection(paneID: 0)
+        XCTAssertEqual(renderer.presentation, .awaitingFrame)
+        XCTAssertNil(renderer.inputControlSurface)
+        XCTAssertNil(renderer.view.window)
+
+        renderer.suppressFirstPublicationForTesting = false
+        _ = renderer.managedSurface?.controlSurface.requestFrame()
+        try await waitUntil { renderer.presentation == .ready }
+        XCTAssertNil(renderer.view.window, "the native frame must be prepared off screen")
+        XCTAssertNotNil(renderer.inputControlSurface)
+        await fixture.session.shutdown()
+    }
+
+    func testSelectionReusesPublishedFrameAcrossWindowAttachment() async throws {
+        let fixture = try await makeNativeFixture()
+        defer { fixture.window.isHidden = true }
+        let renderer = fixture.surface.renderer
+        let surface = renderer.rawSurface
+        renderer.setPresented(false)
+        renderer.view.removeFromSuperview()
+        XCTAssertEqual(renderer.presentation, .pending)
+
+        fixture.session.prepareForPaneSelection(paneID: 0)
+        XCTAssertEqual(renderer.presentation, .ready, "a warm pane must not wait for another UI update")
+        XCTAssertEqual(renderer.rawSurface, surface)
+        renderer.setPresented(true)
+        XCTAssertEqual(renderer.presentation, .ready, "confirmation before attachment must preserve readiness")
+        fixture.window.rootViewController?.view.addSubview(renderer.view)
+        await drain(fixture.session.controller)
+        XCTAssertEqual(renderer.presentation, .ready)
+        renderer.setPresented(false)
+        renderer.view.removeFromSuperview()
+        XCTAssertEqual(renderer.presentation, .pending, "preparation ends when the view is presented")
+        await fixture.session.shutdown()
+    }
+
+    func testSelectionPreparationDoesNotEraseRendererFailure() async throws {
+        let fixture = try await makeNativeFixture(attach: false)
+        defer { fixture.window.isHidden = true }
+        let renderer = fixture.surface.renderer
+        renderer.setPresented(false)
+        renderer.failPresentation(message: "test failure")
+        let failed = renderer.presentation
+        fixture.session.prepareForPaneSelection(paneID: 0)
+        XCTAssertEqual(renderer.presentation, failed)
+        XCTAssertNil(renderer.inputControlSurface)
+        await fixture.session.shutdown()
+    }
+
     func testInitialFrameTimeoutIsRepairableAndCannotBeErasedByLatePublication() async throws {
         let fixture = try await makeNativeFixture(attach: false)
         defer { fixture.window.isHidden = true }
@@ -230,6 +286,36 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         await fixture.session.shutdown()
     }
 
+    func testReplacedRendererKeepsThePanesKeyEncoding() async throws {
+        let fixture = try await makeNativeFixture()
+        defer { fixture.window.isHidden = true }
+        let written = CommandRecorder()
+        fixture.session.controller.setOutboundSink { written.append($0) }
+        func ctrlEscape() async throws -> String? {
+            _ = written.take()
+            let managed = try XCTUnwrap(fixture.surface.renderer.managedSurface)
+            XCTAssertTrue(managed.sendKeyEvent(GhosttySurfaceKeyEvent(keyCode: .escape, mods: [.ctrl])).isAccepted)
+            for _ in 0..<100 {
+                await drain(fixture.session.controller)
+                if let keys = written.take().first(where: { $0.hasPrefix("send-keys") }) { return keys }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return nil
+        }
+        // A pane that asked for no keyboard mode gets a plain Escape, before and after its renderer is replaced.
+        let beforeReplacement = try await ctrlEscape()
+        XCTAssertEqual(beforeReplacement, "send-keys -H -t %0 1b")
+        var results: [TerminalPaneRenderer.RendererReplacementResult] = []
+        fixture.surface.replaceRenderer(
+            baseConfig: fixture.runtime.makeTmuxBaseSurfaceConfig(),
+            metrics: fixture.metrics, theme: .remuxDark
+        ) { results.append($0) }
+        try await waitUntil { results == [.replaced] && fixture.surface.renderer.presentation == .ready }
+        let afterReplacement = try await ctrlEscape()
+        XCTAssertEqual(afterReplacement, "send-keys -H -t %0 1b")
+        await fixture.session.shutdown()
+    }
+
     func testReplacementUsesResizeArrivingDuringNativeUnregister() async throws {
         let fixture = try await makeNativeFixture()
         defer { fixture.window.isHidden = true }
@@ -242,10 +328,15 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         // Unregister acknowledgement is dispatched asynchronously. This update
         // arrives before installation, without relying on a timing sleep.
         XCTAssertTrue(fixture.surface.renderer.updateDisplay(metrics: resized))
-        try await waitUntil { !results.isEmpty }
-        XCTAssertEqual(results, [.replaced])
+        // The replacement is installed at that size before tmux's grid follows, which then lets it draw.
+        try await waitUntil { fixture.surface.renderer.isAwaitingReplacementFrameForTesting }
         XCTAssertEqual(fixture.surface.renderer.managedSurface?.controlSurface.currentSize().width_px, resized.pixelWidth)
         XCTAssertEqual(fixture.surface.renderer.managedSurface?.controlSurface.currentSize().height_px, resized.pixelHeight)
+        await tmuxResizesThePaneTo80x30(in: fixture.session)
+        // The fixture answers no recapture, so nothing else wakes the renderer once the grid fits.
+        XCTAssertTrue(try XCTUnwrap(fixture.surface.renderer.managedSurface).controlSurface.requestFrame())
+        try await waitUntil { !results.isEmpty }
+        XCTAssertEqual(results, [.replaced])
         XCTAssertEqual(fixture.surface.renderer.presentation, .ready)
         await fixture.session.shutdown()
     }
@@ -263,6 +354,7 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(fixture.surface.renderer.managedSurface).rendererIsAvailable)
         let resized = try XCTUnwrap(fixture.measurement.displayMetrics(columns: 80, rows: 30))
         XCTAssertTrue(fixture.surface.renderer.updateDisplay(metrics: resized))
+        await tmuxResizesThePaneTo80x30(in: fixture.session)
         fixture.surface.renderer.suppressReplacementPublicationForTesting = false
         XCTAssertTrue(try XCTUnwrap(fixture.surface.renderer.managedSurface).controlSurface.requestFrame())
         try await waitUntil { !results.isEmpty }
@@ -387,15 +479,7 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
 
     func testDelayedInitialCreationAppliesCurrentViewportAndThemeBeforeReady() async throws {
         let fixture = try await makeDelayedNativeFixture()
-        let latest = TmuxSessionController.TopologySnapshot(
-            sessionName: "main",
-            windows: [.init(id: 0, name: "test", active: true, zoomed: false,
-                            width: 80, height: 30, activePaneID: 0)],
-            panes: [.init(id: 0, windowID: 0, x: 0, y: 0, width: 80, height: 30,
-                          currentCommand: "", currentPath: "", phase: .live)],
-            activeWindowID: 0
-        )
-        fixture.session.handleTopology(latest)
+        await tmuxResizesThePaneTo80x30(in: fixture.session)
         fixture.theme.value = .remuxLight
         fixture.deliver()
         let admitted = try XCTUnwrap(fixture.session.surfacesByPaneID[0])
@@ -654,6 +738,13 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         for _ in 0..<3 { await drain(session.controller) }
     }
 
+    /// tmux resizes the 83x44 pane to 80x30, as when another client resizes the window. The pane's terminal
+    /// follows the layout with the topology, and its renderer draws only once its view and that grid agree.
+    private func tmuxResizesThePaneTo80x30(in session: TmuxTerminalSession) async {
+        session.controller.pump(Data("%layout-change @0 a45d,80x30,0,0,0 a45d,80x30,0,0,0 *\n".utf8))
+        for _ in 0..<3 { await drain(session.controller) }
+    }
+
     private func waitUntil(_ condition: () -> Bool) async throws {
         for _ in 0..<150 {
             if condition() { return }
@@ -766,5 +857,22 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
             currentPath: "",
             phase: phase
         )
+    }
+}
+
+/// The command lines the controller wrote.
+private final class CommandRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var written = Data()
+
+    func append(_ data: Data) {
+        lock.withLock { written.append(data) }
+    }
+
+    func take() -> [String] {
+        lock.withLock {
+            defer { written.removeAll() }
+            return String(decoding: written, as: UTF8.self).split(separator: "\n").map(String.init)
+        }
     }
 }

@@ -102,11 +102,6 @@ protocol GhosttyTerminalRenderingModeling: ObservableObject {
         claimActiveViewport: Bool
     )
 
-    /// Host hint that the terminal viewport is (not) in its settled
-    /// shape — false while a transient overlay (software keyboard) is
-    /// changing the layout. Engines use it to decide which reported
-    /// viewport is safe to carry into a reconnect.
-    func setViewportStabilityHint(stable: Bool)
 }
 
 extension GhosttyTerminalRenderingModeling {
@@ -121,15 +116,15 @@ extension GhosttyTerminalRenderingModeling {
 
 @MainActor
 protocol GhosttyTerminalInputModeling: ObservableObject {
-    /// tmux's prefix key (Ctrl+B) is held briefly so Ctrl+B [ can open tmux's copy mode.
-    var holdsTmuxPrefixKey: Bool { get }
-
     /// The surface the focused input operations reach now, by the same checks they make; nil while
     /// they would refuse input. The keyboard's unfinished composition belongs to it.
     var focusedInputSurfaceID: UUID? { get }
 
     @discardableResult
     func sendInputToFocusedSurface(_ text: String) -> FocusedTerminalInputSubmissionResult
+
+    /// Brings the focused pane back from its history to its live rows, as typing into it would.
+    func returnFocusedPaneToLiveRows()
 
     @discardableResult
     func sendPasteToFocusedSurface(_ text: String) -> FocusedTerminalInputSubmissionResult
@@ -258,9 +253,6 @@ protocol GhosttyTerminalActionModeling: ObservableObject {
     var askedCloseConfirmation: GhosttyCloseConfirmation? { get }
 
     func answerAskedCloseConfirmation(agreed: Bool)
-
-    @discardableResult
-    func enterFocusedTmuxCopyMode() -> GhosttyTerminalActionOutcome
 
     // MARK: Topology action interaction effects
 

@@ -47,6 +47,7 @@ final class HerdrScreenModel {
     /// The session's workspaces and tabs, from the newest snapshot, kept across a reconnect.
     let places = HerdrSessionPlaces()
     private var findMethodsAvailable = false
+    private var paneScrollAvailable = false
     private(set) var findPresentation: TerminalFindPresentation?
     private(set) var isFindInputBlocked = false
     var canFindInPane: Bool { findMethodsAvailable && shownAttempt != nil && popup.popup == nil }
@@ -276,6 +277,13 @@ final class HerdrScreenModel {
         var wakeRetry: Duration = .seconds(2)
     }
 
+    /// A recovery a replacement model takes over: it reconnects by itself as a session that has
+    /// connected, and the shorter delays after the app came back still apply. Its delays start over, as
+    /// after a reconnect the user asks for.
+    struct RecoveryHandoff {
+        fileprivate let wokeAt: ContinuousClock.Instant?
+    }
+
     /// What follows an attempt's end.
     private enum Recovery {
         /// A dropped connection: try again with growing delays, showing the last frame meanwhile.
@@ -291,6 +299,9 @@ final class HerdrScreenModel {
     private let recoveryTiming: RecoveryTiming
     private let onRuntimeStateChange: (TerminalRuntimeStateUpdate) -> Void
     private let onNotification: (NotificationEvent) -> Void
+    /// Asked before each reconnect the model starts by itself. False means the model doesn't reconnect:
+    /// the root has replaced it or let it go.
+    private let mayReconnectByItself: (HerdrScreenModel) -> Bool
     private let engine: HerdrTerminalEngine
     /// Where the phone keeps the zooms Remux made, for the session's end to take off.
     private let zoomKeepers: HerdrZoomKeepers
@@ -314,9 +325,10 @@ final class HerdrScreenModel {
     private var attemptCount: UInt64 = 0
     private var sizeWaiter: CheckedContinuation<Void, Never>?
 
-    /// Whether any connection reached its first snapshot. Only then does a failure reconnect by itself:
-    /// a session that never opened says why.
-    private var hasConnected = false
+    /// Whether the session has connected: a connection reached its first snapshot, in this model or in
+    /// the one whose recovery it continues. Only then does a failure reconnect by itself: a session
+    /// that never opened says why.
+    private var hasConnected: Bool
     /// A retry is waiting or under way after a drop; the session reads as reconnecting meanwhile.
     private var isReconnecting = false
     /// Failed attempts since the last stable connection, which set the next delay.
@@ -331,7 +343,7 @@ final class HerdrScreenModel {
 
     private(set) var isSelected = false
     private var appPhase = GhosttyAppLifecyclePhase.active
-    private var lastViewport: (size: CGSize, scale: CGFloat)?
+    private(set) var lastViewport: (size: CGSize, scale: CGFloat)?
     private(set) var measurement: GhosttyTerminalViewportMeasurement?
     /// The shell size requested from Herdr. A directly attached popup follows the physical viewport
     /// independently while selected; a hidden session adopts the latest size for its next show.
@@ -421,6 +433,8 @@ final class HerdrScreenModel {
         openBridge: @escaping BridgeOpener,
         onRuntimeStateChange: @escaping (TerminalRuntimeStateUpdate) -> Void,
         onNotification: @escaping (NotificationEvent) -> Void,
+        mayReconnectByItself: @escaping (HerdrScreenModel) -> Bool = { _ in true },
+        continuing recovery: RecoveryHandoff? = nil,
         connectionTiming: HerdrConnection.Timing = HerdrConnection.Timing(),
         recoveryTiming: RecoveryTiming = RecoveryTiming(),
         switchingCueDelay: Duration = HerdrScreenModel.switchingCueDelay,
@@ -437,6 +451,9 @@ final class HerdrScreenModel {
         self.openBridge = openBridge
         self.onRuntimeStateChange = onRuntimeStateChange
         self.onNotification = onNotification
+        self.mayReconnectByItself = mayReconnectByItself
+        hasConnected = recovery != nil
+        wokeAt = recovery?.wokeAt
         self.connectionTiming = connectionTiming
         self.recoveryTiming = recoveryTiming
         self.switchingCueDelay = switchingCueDelay
@@ -470,6 +487,12 @@ final class HerdrScreenModel {
     var isDisconnected: Bool {
         guard let attempt else { return true }
         return attempt.ended
+    }
+
+    /// Set while a reconnect by itself is due for a session that has connected.
+    var recoveryHandoff: RecoveryHandoff? {
+        guard hasConnected, recoveryDue != nil else { return nil }
+        return RecoveryHandoff(wokeAt: wokeAt)
     }
 
     // MARK: - What the root wants
@@ -701,7 +724,7 @@ final class HerdrScreenModel {
 
     private func leaveBackground() {
         wokeAt = .now
-        if recoveryDue != nil { restart() }
+        if recoveryDue != nil { recover() }
     }
 
     /// Live settings: the renderers take the new appearance in place, and Herdr gets the new colours.
@@ -1454,9 +1477,10 @@ final class HerdrScreenModel {
 
     // MARK: - Scrolling
 
-    /// History lines per wheel step, as Herdr's client sends by default. A program that reads the mouse,
-    /// or takes the wheel as arrow keys, gets one report or key per step instead.
-    static let wheelLines: UInt16 = 3
+    /// History lines per wheel step. A step is a row of finger travel, so one line keeps the history with the
+    /// finger. A program that reads the mouse, or takes the wheel as arrow keys, gets one report or key per step
+    /// whatever this says.
+    static let wheelLines: UInt16 = 1
 
     /// A scroll gesture's travel over a pane becomes Herdr wheel steps the way Ghostty turns travel into
     /// lines for tmux: one step per cell height, the rest kept for the next. Herdr decides what a step
@@ -1493,6 +1517,18 @@ final class HerdrScreenModel {
         )
         let events = Array(repeating: HerdrInputEvent.mouse(wheel), count: Int(steps.magnitude))
         return send(events, to: target) == .accepted
+    }
+
+    /// Herdr keeps a pane's history position, so the focused pane's return to its live rows is a scroll Herdr makes.
+    /// It is asked whatever the position last reported, which can trail scrolls still on their way to Herdr. If it
+    /// fails, the first key typed returns the pane there, as Herdr does with input.
+    func returnFocusedPaneToLiveRows() {
+        guard paneScrollAvailable, popup.popup == nil, let attempt = shownAttempt, let paneID = focusedPaneID
+        else { return }
+        struct Params: Encodable, Sendable { let pane_id: String; let offset_from_bottom: UInt64 }
+        Task { [weak self] in
+            _ = await self?.command("pane.scroll", params: Params(pane_id: paneID, offset_from_bottom: 0), on: attempt)
+        }
     }
 
     private func applyScroll(toPane paneID: String) {
@@ -1817,6 +1853,7 @@ final class HerdrScreenModel {
         guard isCurrent(attempt) else { return }
         let methods = await connection.negotiated?.methods ?? []
         findMethodsAvailable = methods.contains("pane.copy_search") && methods.contains("pane.scroll")
+        paneScrollAvailable = methods.contains("pane.scroll")
         await feed.opened(methods: methods, commandTimeout: connectionTiming.command)
         guard isCurrent(attempt) else { return }
         attempt.isOpen = true
@@ -2161,8 +2198,15 @@ final class HerdrScreenModel {
         recoveryTimer = Task { [weak self] in
             try? await Task.sleep(until: due, clock: .continuous)
             guard !Task.isCancelled else { return }
-            self?.restart()
+            self?.recover()
         }
+    }
+
+    /// The reconnect by itself, when its delay is up or the app comes back, unless the root turns it down
+    /// (`mayReconnectByItself`).
+    private func recover() {
+        guard mayReconnectByItself(self) else { return }
+        restart()
     }
 
     private func cancelRecovery() {

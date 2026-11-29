@@ -61,8 +61,8 @@ final class SSHTmuxControlTransportTests: XCTestCase {
 
         let defaultConfiguration = SSHTmuxControlConfiguration(
             host: server.host,
-            authenticationMethod: {
-                .passwordBased(username: server.username, password: "pw")
+            prepareAuthentication: {
+                SSHPreparedAuthentication { .passwordBased(username: server.username, password: "pw") }
             },
             hostKeyValidator: trustedHostStore.validator(for: server),
             sessionName: "base"
@@ -73,8 +73,8 @@ final class SSHTmuxControlTransportTests: XCTestCase {
 
         let tracedConfiguration = SSHTmuxControlConfiguration(
             host: server.host,
-            authenticationMethod: {
-                .passwordBased(username: server.username, password: "pw")
+            prepareAuthentication: {
+                SSHPreparedAuthentication { .passwordBased(username: server.username, password: "pw") }
             },
             hostKeyValidator: trustedHostStore.validator(for: server),
             connectTimeout: .seconds(10),
@@ -157,9 +157,10 @@ final class SSHTmuxControlTransportTests: XCTestCase {
             traceFlowID: nil
         )
 
-        XCTAssertEqual(tailscale.authenticationTimeout, .minutes(5))
+        XCTAssertEqual(tailscale.verificationTimeout, .minutes(5))
+        XCTAssertEqual(tailscale.connectTimeout, .seconds(10), "a silent server fails as fast for every sign-in")
         XCTAssertNotNil(tailscale.onTailscaleSSHCheck)
-        XCTAssertNil(password.authenticationTimeout)
+        XCTAssertNil(password.verificationTimeout)
         XCTAssertNil(password.onTailscaleSSHCheck)
     }
 
@@ -626,6 +627,129 @@ final class SSHTmuxControlTransportTests: XCTestCase {
         await pool.closeAllConnectionsForTesting()
     }
 
+    func testSuspectConnectionTakesNoNewConsumers() async throws {
+        let pool = RemuxSSHRootService()
+        let key = makeSSHRootKey()
+        let suspect = await pool.insertEntryForTesting(for: key)
+        let other = await pool.insertEntryForTesting(for: key, alongsideExisting: true)
+        await pool.markSuspectForTesting(generation: suspect)
+
+        let reserved = await pool.reserveEntryForTesting(for: key)
+
+        XCTAssertEqual(reserved?.generation, other, "a new consumer went to the suspect connection")
+        let entries = await pool.snapshot().entries(for: key)
+        XCTAssertEqual(entries.first { $0.generation == suspect }?.isSuspect, true)
+        XCTAssertEqual(entries.first { $0.generation == suspect }?.reservationCount, 0)
+        await pool.closeAllConnectionsForTesting()
+    }
+
+    func testSuspectConnectionAloneTakesNoNewConsumers() async throws {
+        let pool = RemuxSSHRootService()
+        let key = makeSSHRootKey()
+        let suspect = await pool.insertEntryForTesting(for: key)
+        await pool.markSuspectForTesting(generation: suspect)
+
+        let reserved = await pool.reserveEntryForTesting(for: key)
+
+        XCTAssertNil(reserved, "with only a suspect connection, a new consumer must get a new one")
+        await pool.closeAllConnectionsForTesting()
+    }
+
+    func testSpareTakesConsumersOnlyOnceSignedIn() async throws {
+        let pool = RemuxSSHRootService()
+        let key = makeSSHRootKey()
+        let suspect = await pool.insertEntryForTesting(for: key)
+        await pool.markSuspectForTesting(generation: suspect)
+        let spare = await pool.insertEntryForTesting(
+            for: key,
+            readiness: .connecting,
+            isSpare: true,
+            alongsideExisting: true
+        )
+
+        let whileSigningIn = await pool.reserveEntryForTesting(for: key)
+        await pool.markAuthenticationSucceededForTesting(for: key, generation: spare)
+        let onceSignedIn = await pool.reserveEntryForTesting(for: key)
+
+        XCTAssertNil(whileSigningIn, "a consumer waited on a spare's sign-in, which gives up if the server asks")
+        XCTAssertEqual(onceSignedIn?.generation, spare)
+        await pool.closeAllConnectionsForTesting()
+    }
+
+    func testSuspicionPassesOverASignInThatAlreadyFailed() async throws {
+        let pool = RemuxSSHRootService()
+        let key = makeSSHRootKey()
+        let suspect = await pool.insertEntryForTesting(for: key, configuration: makeRefusedRootConfiguration())
+        let failed = RemuxSSHRootAttempt { throw SSHTmuxControlTransportError.closed }
+        _ = try? await failed.task.value
+        await pool.insertEntryForTesting(for: key, readiness: .connecting, alongsideExisting: true, attempt: failed)
+
+        let startedSpare = await pool.suspectForTesting(for: key, generation: suspect)
+
+        XCTAssertTrue(startedSpare, "a sign-in that already failed counted as one under way")
+        await pool.closeAllConnectionsForTesting()
+    }
+
+    func testSuspicionSharesASignInAlreadyUnderWay() async throws {
+        let pool = RemuxSSHRootService()
+        let key = makeSSHRootKey()
+        let suspect = await pool.insertEntryForTesting(for: key, configuration: makeRefusedRootConfiguration())
+        await pool.insertEntryForTesting(for: key, readiness: .connecting, alongsideExisting: true)
+
+        let startedSpare = await pool.suspectForTesting(for: key, generation: suspect)
+
+        XCTAssertFalse(startedSpare, "a second sign-in started beside one already under way")
+        await pool.closeAllConnectionsForTesting()
+    }
+
+    func testPrewarmSkipsASuspectConnection() async throws {
+        let pool = RemuxSSHRootService()
+        let key = makeSSHRootKey()
+        let suspect = await pool.insertEntryForTesting(for: key)
+        await pool.markSuspectForTesting(generation: suspect)
+
+        let prewarmed = await pool.prewarmGenerationForTesting(
+            for: key,
+            configuration: makeRefusedRootConfiguration()
+        )
+
+        XCTAssertNotEqual(prewarmed, suspect, "a prewarm reused the suspect connection")
+        await pool.closeAllConnectionsForTesting()
+    }
+
+    func testConnectionAskingNoOneGivesUpATailscaleCheck() throws {
+        let shown = NIOLockedValueBox(0)
+        let refused = makeRefusedRootConfiguration()
+        let configuration = RemuxSSHRootConfiguration(
+            host: refused.host,
+            port: refused.port,
+            prepareAuthentication: refused.prepareAuthentication,
+            hostKeyValidator: refused.hostKeyValidator,
+            connectTimeout: .seconds(2),
+            verificationTimeout: .seconds(90),
+            onTailscaleSSHCheck: { _ in shown.withLockedValue { $0 += 1 } }
+        )
+        let cancelled = NIOLockedValueBox(false)
+        let challenge = try XCTUnwrap(TailscaleSSHCheckChallenge.parse(
+            from: "# To authenticate, visit: https://login.tailscale.com/a/5fb81378394f\n"
+        ))
+        let request = TailscaleSSHCheckRequest(
+            id: UUID(),
+            challenge: challenge,
+            cancel: { cancelled.withLockedValue { $0 = true } }
+        )
+
+        let quiet = configuration.askingNoOne
+        quiet.onTailscaleSSHCheck?(.presented(request))
+
+        XCTAssertTrue(cancelled.withLockedValue { $0 }, "the check was not given up")
+        XCTAssertEqual(shown.withLockedValue { $0 }, 0, "the check reached the screen")
+        XCTAssertEqual(quiet.verificationTimeout, configuration.verificationTimeout)
+        XCTAssertEqual(quiet.connectTimeout, configuration.connectTimeout)
+        XCTAssertEqual(quiet.host, configuration.host)
+        XCTAssertEqual(quiet.port, configuration.port)
+    }
+
     func testSSHRootServiceSeparatesInteractiveAndTransferConnections() async throws {
         let pool = RemuxSSHRootService()
         let serverID = UUID()
@@ -685,6 +809,165 @@ final class SSHTmuxControlTransportTests: XCTestCase {
         let reserved = await pool.reserveEntryForTesting(for: key)
         XCTAssertEqual(reserved?.generation, first)
         await pool.closeAllConnectionsForTesting()
+    }
+
+    /// A connection that can't be opened comes out as the one error the app owns for it, with the system's reason,
+    /// whatever the transport reported underneath.
+    func testAConnectionThatCantOpenIsReportedAsUnreachable() async {
+        do {
+            _ = try await RemuxSSHRootBootstrap.authenticate(
+                using: makeRefusedRootConfiguration(),
+                trace: RemuxTransportStartupTrace(flowID: nil)
+            )
+            XCTFail("expected the connection to fail")
+        } catch {
+            guard case .unreachable? = error as? RemuxSSHConnectError else {
+                return XCTFail("expected an unreachable server, got \(error)")
+            }
+            let reason = GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(error)
+            XCTAssertEqual(reason.kind, .serverUnreachable)
+            XCTAssertEqual(reason.detail, "Connection refused")
+        }
+    }
+
+    /// Private and VPN-range IPv4 addresses are connected to as they are; everything else is looked up, so
+    /// IPv6-only networks still translate public addresses, and addresses iOS never translates keep the lookup.
+    func testOnlyPrivateAndSharedRangeIPv4AddressesSkipTheLookup() {
+        for host in ["10.1.2.3", "172.16.0.1", "172.31.255.254", "192.168.1.5", "100.64.0.1", "100.118.24.87", "100.127.255.254"] {
+            let address = RemuxSSHHostAddress.localIPv4(host, port: 2222)
+            XCTAssertEqual(address?.ipAddress, host, host)
+            XCTAssertEqual(address?.port, 2222, host)
+        }
+        for host in [
+            "127.0.0.1", "169.254.3.4", "172.15.0.1", "172.32.0.1", "100.63.255.255", "100.128.0.1",
+            "8.8.8.8", "140.82.114.4", "localhost", "mac.example.ts.net", "fd7a:115c:a1e0::1",
+            "10.5", "10.0.0.256", "", " 10.0.0.1",
+        ] {
+            XCTAssertNil(RemuxSSHHostAddress.localIPv4(host, port: 22), host)
+        }
+        // A saved port outside 1...65535 never reaches SocketAddress, which traps on it.
+        for port in [0, 65536, -1] {
+            XCTAssertNil(RemuxSSHHostAddress.localIPv4("10.1.2.3", port: port), "\(port)")
+        }
+        XCTAssertNotNil(RemuxSSHHostAddress.localIPv4("10.1.2.3", port: 65535))
+    }
+
+    /// A server that turns the sign-in down comes out as Authentication Failed by the error's type, through the
+    /// real bootstrap. The test server rejects any sign-in for a user other than its own, as a wrong password is.
+    func testASignInTheServerTurnsDownIsAnAuthenticationFailure() async throws {
+        let server = try await SSHPublicKeyLiveTestServer.start(username: "remux")
+        defer { server.stop() }
+        let loopback = makeLoopbackSession(port: server.port)
+        try loopback.trustedHostStore.trustHostKey(loopback.challenge(for: server))
+        let configuration = RemuxSSHRootConfiguration(
+            host: loopback.server.host,
+            port: loopback.server.port,
+            prepareAuthentication: {
+                try SSHAuthenticationMethodFactory.prepare(username: "someone-else", credential: .password("wrong"))
+            },
+            hostKeyValidator: loopback.trustedHostStore.validator(for: loopback.server),
+            connectTimeout: .seconds(5)
+        )
+
+        do {
+            _ = try await RemuxSSHRootBootstrap.authenticate(
+                using: configuration,
+                trace: RemuxTransportStartupTrace(flowID: nil)
+            )
+            XCTFail("expected the server to turn the sign-in down")
+        } catch {
+            XCTAssertEqual(
+                GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(error).kind,
+                .authentication,
+                "\(error)"
+            )
+        }
+    }
+
+    /// A port saved outside 1...65535 is turned down before either route is tried, with the editor's own words, rather
+    /// than reported as a server that couldn't be reached.
+    func testAnOutOfRangePortIsAConfigurationErrorNotAnUnreachableServer() async {
+        let refused = makeRefusedRootConfiguration()
+        for (host, port) in [("10.1.2.3", 65536), ("server.example.test", 0)] {
+            let configuration = RemuxSSHRootConfiguration(
+                host: host,
+                port: port,
+                prepareAuthentication: refused.prepareAuthentication,
+                hostKeyValidator: refused.hostKeyValidator,
+                connectTimeout: .seconds(2)
+            )
+            do {
+                _ = try await RemuxSSHRootBootstrap.authenticate(
+                    using: configuration,
+                    trace: RemuxTransportStartupTrace(flowID: nil)
+                )
+                XCTFail("expected \(host):\(port) to be turned down")
+            } catch {
+                XCTAssertEqual(error as? RemuxSSHConfigurationError, .invalidPort(port), "\(error)")
+                let reason = GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(error)
+                XCTAssertEqual(reason.kind, .invalidSettings)
+                XCTAssertEqual(reason.detail, "Port must be between 1 and 65535.")
+            }
+        }
+    }
+
+    /// A name that doesn't exist reads plainly; a resolver that couldn't answer keeps its own words, so the two read
+    /// differently.
+    func testALookupFailureSaysWhichKindItWas() {
+        XCTAssertEqual(
+            RemuxSSHConnectError.lookupReason(
+                errorCode: Int(EAI_NONAME),
+                resolverText: String(cString: gai_strerror(EAI_NONAME))
+            ),
+            "The server's address couldn't be found."
+        )
+        let unanswered = String(cString: gai_strerror(EAI_AGAIN))
+        XCTAssertEqual(
+            RemuxSSHConnectError.lookupReason(errorCode: Int(EAI_AGAIN), resolverText: unanswered),
+            unanswered.prefix(1).uppercased() + unanswered.dropFirst()
+        )
+        XCTAssertEqual(
+            RemuxSSHConnectError.lookupReason(errorCode: Int(EAI_AGAIN), resolverText: ""),
+            "The server's address couldn't be looked up."
+        )
+    }
+
+    /// A lookup that fails carries the resolver's answer to the details line, through the formatter. NIO's lookup error
+    /// can't be made outside NIO, so this asks the system's resolver for a name that can't exist, and compares the
+    /// detail with the formatter's reading of whatever it answered.
+    func testALookupFailureCarriesTheResolversAnswer() async {
+        let refused = makeRefusedRootConfiguration()
+        let configuration = RemuxSSHRootConfiguration(
+            host: "remux-test.invalid",
+            port: 22,
+            prepareAuthentication: refused.prepareAuthentication,
+            hostKeyValidator: refused.hostKeyValidator,
+            connectTimeout: .seconds(5)
+        )
+
+        do {
+            _ = try await RemuxSSHRootBootstrap.authenticate(
+                using: configuration,
+                trace: RemuxTransportStartupTrace(flowID: nil)
+            )
+            XCTFail("expected the lookup to fail")
+        } catch {
+            guard case .unreachable(let underlying)? = error as? RemuxSSHConnectError,
+                  let connectionError = underlying as? NIOConnectionError,
+                  let unknownHost = (connectionError.dnsAError ?? connectionError.dnsAAAAError)
+                      as? SocketAddressError.UnknownHost else {
+                return XCTFail("expected a failed lookup, got \(error)")
+            }
+            let reason = GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(error)
+            XCTAssertEqual(reason.kind, .serverUnreachable)
+            XCTAssertEqual(
+                reason.detail,
+                RemuxSSHConnectError.lookupReason(
+                    errorCode: unknownHost.errorCode,
+                    resolverText: unknownHost.errorDescription
+                )
+            )
+        }
     }
 
     func testSSHRootServiceRefusalOnALoneLeaseLeavesRootTakingConsumers() async throws {
@@ -1462,8 +1745,8 @@ final class SSHTmuxControlTransportTests: XCTestCase {
         let transport = SSHTmuxControlTransport(
             configuration: SSHTmuxControlConfiguration(
                 host: server.host,
-                authenticationMethod: {
-                    .passwordBased(username: server.username, password: "pw")
+                prepareAuthentication: {
+                    SSHPreparedAuthentication { .passwordBased(username: server.username, password: "pw") }
                 },
                 hostKeyValidator: trustedHostStore.validator(for: server),
                 sessionName: "base"
@@ -1480,6 +1763,194 @@ final class SSHTmuxControlTransportTests: XCTestCase {
         } catch {
             XCTFail("unexpected error: \(error)")
         }
+    }
+
+    /// The return check, through a relay that can silence the connections it carries while new ones get through: a
+    /// connection that stays silent while a spare signs in is closed long before the open deadline, and the next
+    /// claim lands on the spare.
+    func testConnectionCheckClosesAConnectionSilentThroughASparesSignIn() async throws {
+        let checked = try await makeCheckedLoopback()
+        let first = try await claimSignedIn(checked)
+
+        checked.relay.stallExisting()
+        let start = ContinuousClock.now
+        await checked.pool.checkConnections(reason: "test")
+        try await waitUntil("the silent connection was left open", timeout: openDeadline) {
+            !first.sshRoot.rootChannel.isActive
+        }
+        let elapsed = ContinuousClock.now - start
+
+        XCTAssertGreaterThanOrEqual(elapsed, RemuxSSHRootService.suspicionDelay)
+        XCTAssertLessThan(elapsed, openDeadline / 2, "closed by the open deadline, not on the spare's evidence")
+        let second = try await checked.claim()
+        XCTAssertFalse(second.sshRoot === first.sshRoot)
+        try await waitUntil("the claim didn't ride the spare") {
+            await checked.pool.snapshot().entries(for: checked.key).map(\.isSpare) == [true]
+        }
+        await second.release(.reusable)
+        await first.release(.invalidated)
+    }
+
+    /// The spare can't get through, but a session's own sign-in does: that sign-in closes the silent connection,
+    /// rather than the open deadline.
+    func testConsumersSignInClosesASuspectWhoseSpareFailed() async throws {
+        let checked = try await makeCheckedLoopback()
+        let first = try await claimSignedIn(checked)
+        checked.relay.refuseNew()
+        checked.relay.stallExisting()
+        await checked.pool.checkConnections(reason: "test")
+        try await waitUntil("no spare was tried and given up") {
+            let entries = await checked.pool.snapshot().entries(for: checked.key)
+            return checked.relay.refusedCount == 1 && entries.count == 1 && entries.first?.isSuspect == true
+        }
+        checked.relay.refuseNew(false)
+
+        let start = ContinuousClock.now
+        let second = try await checked.claim()
+        try await waitUntil("the session's sign-in left the silent connection open") {
+            !first.sshRoot.rootChannel.isActive
+        }
+
+        XCTAssertFalse(second.sshRoot === first.sshRoot)
+        XCTAssertLessThan(ContinuousClock.now - start, openDeadline / 2)
+        await second.release(.reusable)
+        await first.release(.invalidated)
+    }
+
+    /// A later check (the network changing again) starts a new spare for a suspect whose first spare failed.
+    func testLaterCheckStartsANewSpareForASuspect() async throws {
+        let checked = try await makeCheckedLoopback()
+        let first = try await claimSignedIn(checked)
+        checked.relay.refuseNew()
+        checked.relay.stallExisting()
+        await checked.pool.checkConnections(reason: "test")
+        try await waitUntil("no spare was tried and given up") {
+            let entries = await checked.pool.snapshot().entries(for: checked.key)
+            return checked.relay.refusedCount == 1 && entries.count == 1 && entries.first?.isSuspect == true
+        }
+        checked.relay.refuseNew(false)
+
+        let start = ContinuousClock.now
+        await checked.pool.checkConnections(reason: "test")
+        try await waitUntil("the second check left the silent connection open", timeout: openDeadline) {
+            !first.sshRoot.rootChannel.isActive
+        }
+
+        XCTAssertLessThan(ContinuousClock.now - start, openDeadline / 2)
+        try await waitUntil("the second check's spare, signed in, isn't what's left") {
+            let entries = await checked.pool.snapshot().entries(for: checked.key)
+            return entries.count == 1 && entries[0].isSpare && entries[0].readiness == .ready
+        }
+        await first.release(.invalidated)
+    }
+
+    /// Any byte ends suspicion, not only the probe's answer: with the probe's open held at the server and no spare
+    /// allowed, a refused forward is the only thing heard, and the next claim reuses the connection.
+    func testAnyByteEndsSuspicionWhileTheProbeWaits() async throws {
+        let checked = try await makeCheckedLoopback(sessionConfirmationDelay: .seconds(30))
+        let first = try await claimSignedIn(checked)
+        checked.relay.refuseNew()
+        await checked.pool.checkConnections(reason: "test")
+        try await waitUntil("the connection never fell under suspicion, or no spare was tried") {
+            let suspect = await checked.pool.snapshot().entries(for: checked.key).first?.isSuspect == true
+            return suspect && checked.relay.refusedCount == 1
+        }
+
+        // The server refuses forwards at once (it answers only sessions, and holds those).
+        let trace = RemuxTransportStartupTrace(flowID: nil)
+        _ = try? await first.sshRoot.openDirectTCPIPChannel(
+            to: RemuxSSHDirectTCPIPTarget(host: "127.0.0.1", port: 8080),
+            originatorAddress: try SocketAddress(ipAddress: "127.0.0.1", port: 0),
+            trace: trace,
+            channelInitializer: { $0.eventLoop.makeSucceededFuture(()) }
+        )
+        let entry = await checked.pool.snapshot().entries(for: checked.key).first
+        let second = try await checked.claim()
+
+        XCTAssertEqual(entry?.isSuspect, false, "a byte heard didn't end the suspicion")
+        XCTAssertTrue(second.sshRoot === first.sshRoot)
+        XCTAssertEqual(checked.relay.refusedCount, 1, "the claim tried a sign-in of its own")
+        await second.release(.reusable)
+        await first.release(.reusable)
+    }
+
+    /// A connection retired while a session still uses it (another user gave it back as broken) is judged on return
+    /// like any other: silent, it is cut over on its spare's sign-in instead of waiting out the open deadline.
+    func testRetiredConnectionSilentOnReturnIsCutOver() async throws {
+        let checked = try await makeCheckedLoopback()
+        let session = try await claimSignedIn(checked)
+        let other = try await checked.claim()
+        XCTAssertTrue(other.sshRoot === session.sshRoot)
+        await other.release(.invalidated)
+        let retired = await checked.pool.snapshot().retiredCount
+        XCTAssertEqual(retired, 1, "giving one lease back as broken didn't retire the connection")
+
+        checked.relay.stallExisting()
+        let start = ContinuousClock.now
+        await checked.pool.checkConnections(reason: "test")
+        try await waitUntil("the retired connection was left to the open deadline", timeout: openDeadline) {
+            !session.sshRoot.rootChannel.isActive
+        }
+
+        XCTAssertLessThan(ContinuousClock.now - start, openDeadline / 2)
+        await session.release(.invalidated)
+        let left = await checked.pool.snapshot().retiredCount
+        XCTAssertEqual(left, 0, "the retired connection outlived its last lease")
+    }
+
+    /// A suspect that answers while its spare is still signing in is kept when the spare then signs in: a spare's
+    /// sign-in closes only a connection still silent.
+    func testSuspectThatAnsweredSurvivesItsSparesSignIn() async throws {
+        let checked = try await makeCheckedLoopback()
+        let first = try await claimSignedIn(checked)
+        checked.server.suspendLaterAuthentication()
+        checked.relay.stallExisting()
+        await checked.pool.checkConnections(reason: "test")
+        try await waitUntil("the connection never fell under suspicion") {
+            await checked.pool.snapshot().entries(for: checked.key).first { !$0.isSpare }?.isSuspect == true
+        }
+        let spareIsHeld = await checked.server.waitForSuspendedAuthentication()
+        XCTAssertTrue(spareIsHeld, "the spare's sign-in never reached the server")
+
+        checked.relay.resume()
+        try await waitUntil("the answer didn't end the suspicion") {
+            await checked.pool.snapshot().entries(for: checked.key).first { !$0.isSpare }?.isSuspect == false
+        }
+        checked.server.resumeAuthentication()
+        try await waitUntil("the spare never signed in") {
+            await checked.pool.snapshot().entries(for: checked.key).contains { $0.isSpare && $0.readiness == .ready }
+        }
+
+        XCTAssertTrue(first.sshRoot.rootChannel.isActive, "the spare's sign-in closed a connection that had answered")
+        let second = try await checked.claim()
+        XCTAssertTrue(second.sshRoot === first.sshRoot)
+        await second.release(.reusable)
+        await first.release(.reusable)
+    }
+
+    /// A connection that answers after falling under suspicion, while no spare could sign in, is kept: it takes
+    /// consumers again, and the next claim lands on it.
+    func testConnectionCheckKeepsAConnectionThatAnswersLate() async throws {
+        let checked = try await makeCheckedLoopback()
+        let first = try await claimSignedIn(checked)
+
+        // Which comes first, the late answer or a spare's sign-in, is a race; with no spare, only the answer decides.
+        checked.relay.refuseNew()
+        checked.relay.stall()
+        await checked.pool.checkConnections(reason: "test")
+        try await waitUntil("the silent connection never fell under suspicion") {
+            await checked.pool.snapshot().entries(for: checked.key).first { !$0.isSpare }?.isSuspect == true
+        }
+        checked.relay.resume()
+        try await waitUntil("the answer didn't clear the suspicion", timeout: openDeadline) {
+            await checked.pool.snapshot().entries(for: checked.key).first { !$0.isSpare }?.isSuspect == false
+        }
+
+        XCTAssertTrue(first.sshRoot.rootChannel.isActive, "a connection that answered was closed")
+        let second = try await checked.claim()
+        XCTAssertTrue(second.sshRoot === first.sshRoot)
+        await second.release(.reusable)
+        await first.release(.reusable)
     }
 
     /// The server confirms a forward only once it reaches the forward's target; a slow target leaves the
@@ -1700,7 +2171,7 @@ final class SSHTmuxControlTransportTests: XCTestCase {
         SSHTmuxControlConfiguration(
             host: loopback.server.host,
             port: loopback.server.port,
-            authenticationMethod: { .passwordBased(username: "remux", password: "pw") },
+            prepareAuthentication: { SSHPreparedAuthentication { .passwordBased(username: "remux", password: "pw") } },
             hostKeyValidator: loopback.trustedHostStore.validator(for: loopback.server),
             connectTimeout: .seconds(5),
             controlNoResponseTimeout: .milliseconds(300),
@@ -1719,9 +2190,58 @@ final class SSHTmuxControlTransportTests: XCTestCase {
         return RemuxSSHRootConfiguration(
             host: server.host,
             port: server.port,
-            authenticationMethod: { .passwordBased(username: "tester", password: "pw") },
+            prepareAuthentication: { SSHPreparedAuthentication { .passwordBased(username: "tester", password: "pw") } },
             hostKeyValidator: trustedHostStore.validator(for: server),
             connectTimeout: .seconds(2)
+        )
+    }
+
+    private var openDeadline: Duration { .nanoseconds(RemuxSSHRoot.channelOpenDeadline.nanoseconds) }
+
+    private struct CheckedLoopback {
+        let pool: RemuxSSHRootService
+        let server: SSHPublicKeyLiveTestServer
+        let relay: SSHPoolLiveRelay
+        let key: RemuxSSHRootKey
+        let configuration: RemuxSSHRootConfiguration
+
+        func claim() async throws -> RemuxSSHClaimedRoot {
+            try await pool.claimRoot(
+                for: key,
+                configuration: configuration,
+                trace: RemuxTransportStartupTrace(flowID: nil)
+            )
+        }
+    }
+
+    /// The first claim, once the pool has marked its connection ready: a check probes only ready connections.
+    private func claimSignedIn(_ checked: CheckedLoopback) async throws -> RemuxSSHClaimedRoot {
+        let claim = try await checked.claim()
+        try await waitUntil("the pool never marked the connection ready") {
+            await checked.pool.snapshot().entry(for: checked.key)?.readiness == .ready
+        }
+        return claim
+    }
+
+    /// A pool whose connections reach the in-process server through a relay the test can silence.
+    private func makeCheckedLoopback(sessionConfirmationDelay: TimeAmount? = nil) async throws -> CheckedLoopback {
+        let server = try await SSHPublicKeyLiveTestServer.start(
+            username: "remux",
+            sessionConfirmationDelay: sessionConfirmationDelay
+        )
+        addTeardownBlock { server.stop() }
+        let relay = try await SSHPoolLiveRelay.start(host: "127.0.0.1", port: server.port)
+        addTeardownBlock { relay.close() }
+        let loopback = makeLoopbackSession(port: relay.port)
+        try loopback.trustedHostStore.trustHostKey(loopback.challenge(for: server))
+        let pool = RemuxSSHRootService()
+        addTeardownBlock { await pool.closeAllConnectionsForTesting() }
+        return CheckedLoopback(
+            pool: pool,
+            server: server,
+            relay: relay,
+            key: loopback.key,
+            configuration: makeLoopbackConfiguration(loopback).sshRootConfiguration
         )
     }
 

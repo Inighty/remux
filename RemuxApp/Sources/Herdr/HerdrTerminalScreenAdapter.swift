@@ -319,8 +319,6 @@ extension HerdrTerminalScreenAdapter: GhosttyTerminalScreenModeling {
         model?.prepareViewport(size: size, scale: scale)
     }
 
-    func setViewportStabilityHint(stable: Bool) {}
-
     /// The session reads as ready once its connection is ready and its focused pane is presented, so the
     /// root sees it connect.
     var terminalScreenPresentationProjection: GhosttyTerminalScreenPresentationProjection {
@@ -398,9 +396,6 @@ extension HerdrTerminalScreenAdapter: GhosttyTerminalScreenModeling {
 
     // MARK: Input
 
-    /// Herdr panes get Ctrl+B at once; Herdr's own keybindings aren't offered on the phone.
-    var holdsTmuxPrefixKey: Bool { false }
-
     /// The popup while it takes the input, else the pane Herdr takes the user's input for.
     var focusedInputSurfaceID: UUID? {
         guard let model else { return nil }
@@ -412,6 +407,10 @@ extension HerdrTerminalScreenAdapter: GhosttyTerminalScreenModeling {
 
     func sendInputToFocusedSurface(_ text: String) -> FocusedTerminalInputSubmissionResult {
         model?.sendText(text) ?? .transportUnavailable
+    }
+
+    func returnFocusedPaneToLiveRows() {
+        model?.returnFocusedPaneToLiveRows()
     }
 
     func sendPasteToFocusedSurface(_ text: String) -> FocusedTerminalInputSubmissionResult {
@@ -713,10 +712,6 @@ extension HerdrTerminalScreenAdapter: GhosttyTerminalScreenModeling {
     private var drawnOutline: HerdrSessionOutline? {
         guard let outline = model?.places.outline, outline.bootID == model?.layout?.bootID else { return nil }
         return outline
-    }
-
-    func enterFocusedTmuxCopyMode() -> GhosttyTerminalActionOutcome {
-        .missingTarget(.focusedPane)
     }
 
     func createTopLevelInteractionEffect() -> GhosttyTopologyActionInteractionEffect {

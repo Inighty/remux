@@ -112,6 +112,11 @@ struct GhosttySurfaceScrollState: Equatable {
     var maxRow: UInt64 {
         total > len ? total - len : 0
     }
+
+    /// Whether the view shows history, above the live rows.
+    var isScrolledBack: Bool {
+        offset < maxRow
+    }
 }
 
 enum GhosttySurfaceScrollRoute: Equatable {
@@ -325,6 +330,9 @@ final class GhosttyKitControlSurface {
     @discardableResult
     func sendMouseScroll(_ event: GhosttySurfaceMouseScrollEvent) -> Bool {
         guard !invalidated else { return false }
+        if event.mods.momentum == .began {
+            ghostty_terminal_surface_mouse_scroll_begin(handle)
+        }
         return Self.accepted(ghostty_terminal_surface_mouse_scroll(
             handle,
             event.deltaX,

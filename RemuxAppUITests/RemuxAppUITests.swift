@@ -127,6 +127,33 @@ final class RemuxAppUITests: XCTestCase {
         _ = waitForTerminalHomeButton()
     }
 
+    /// Swiping the server form puts the keyboard away and leaves the form open, as iOS's own forms do.
+    func testServerFormSwipeLowersTheKeyboard() {
+        launchSimulatorApp()
+        let name = app.textFields["connection.name"]
+        openConnectionSetup()
+        name.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "The keyboard didn't come up.")
+        drag(app.staticTexts["Server"].firstMatch, by: -80)
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 2), "Swiping the form left the keyboard up.")
+        XCTAssertTrue(name.exists, "Swiping the form closed it.")
+    }
+
+    /// A pull on the server form's bar that's let go before it closes the form leaves the keyboard and the cursor
+    /// where they were, so typing carries on.
+    func testServerFormPullLetGoKeepsTheKeyboard() {
+        launchSimulatorApp()
+        let name = app.textFields["connection.name"]
+        openConnectionSetup()
+        name.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "The keyboard didn't come up.")
+        drag(app.navigationBars["New Server"], by: 90)
+        XCTAssertTrue(name.exists, "A short pull closed the form.")
+        XCTAssertTrue(app.keyboards.firstMatch.exists, "Letting go of the pull lowered the keyboard.")
+        name.typeText("Mac mini")
+        XCTAssertEqual(name.value as? String, "Mac mini", "Typing after the pull didn't reach Name.")
+    }
+
     /// The server form closes when pulled down, as an iOS sheet does, and the setup ends with it, so Add Server
     /// opens it again. Once something has been typed, the pull asks first, and keeping on editing keeps the typing.
     func testServerFormClosesOnPullAndAsksBeforeDiscardingTyping() {
@@ -256,6 +283,40 @@ final class RemuxAppUITests: XCTestCase {
         XCTAssertFalse(discard.exists, "The session form asked before discarding.")
     }
 
+    /// New Session in the terminal's Sessions sheet closes with the sheet when pulled down, as the Sessions page
+    /// does, typed in or not, and the setup ends with it: the form doesn't come back in a sheet of its own, and New
+    /// Session opens again without the typing.
+    func testNewSessionInSessionsSheetClosesWhenPulledDown() {
+        launchSeededSimulatorTerminal()
+        let sessionSheet = app.otherElements["terminal.sessions.sheet"]
+        let newSession = app.buttons["terminal.sessions.new"]
+        let name = app.textFields["connection.session"]
+        func openNewSession() {
+            openSessionSwitcherFromTerminal()
+            XCTAssertTrue(newSession.waitForExistence(timeout: 5))
+            newSession.tap()
+            XCTAssertTrue(name.waitForExistence(timeout: 5), "New Session didn't open.")
+        }
+
+        openNewSession()
+        pullSheetDown(titled: "New Session")
+        XCTAssertTrue(sessionSheet.waitForNonExistence(timeout: 5), "Pulling down New Session didn't close the sheet.")
+        XCTAssertFalse(name.waitForExistence(timeout: 1), "The New Session form came back in a sheet of its own.")
+
+        openNewSession()
+        name.tap()
+        name.typeText("draft")
+        pullSheetDown(titled: "New Session")
+        XCTAssertTrue(
+            sessionSheet.waitForNonExistence(timeout: 5),
+            "Pulling down the typed-in New Session didn't close the sheet."
+        )
+        XCTAssertFalse(name.waitForExistence(timeout: 1), "The New Session form came back in a sheet of its own.")
+
+        openNewSession()
+        XCTAssertNotEqual(name.value as? String, "draft", "The pulled-away typing came back.")
+    }
+
     /// Edit Session closes the same way: a pull or the X, without asking, with its name changed.
     func testEditSessionFormClosesWithoutAskingWhenChanged() {
         app.launchEnvironment.merge(
@@ -292,6 +353,18 @@ final class RemuxAppUITests: XCTestCase {
             XCTAssertTrue(name.waitForNonExistence(timeout: 5), "Edit Session didn't close.")
             XCTAssertFalse(discard.exists, "Edit Session asked before discarding.")
         }
+    }
+
+    /// A slow drag from the middle of `element` that's held before letting go, as a finger moves a form rather than
+    /// flicks it.
+    private func drag(_ element: XCUIElement, by dy: CGFloat) {
+        let start = element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        start.press(
+            forDuration: 0.05,
+            thenDragTo: start.withOffset(CGVector(dx: 0, dy: dy)),
+            withVelocity: XCUIGestureVelocity(300),
+            thenHoldForDuration: 0.3
+        )
     }
 
     /// Pulls a sheet down from its navigation bar, wherever its height puts the bar.
@@ -709,7 +782,7 @@ final class RemuxAppUITests: XCTestCase {
         XCTAssertTrue(waitForTerminalFirstResponder(true), "The terminal didn't get the keyboard back after Tabs.")
     }
 
-    func testComposerTogglePreservesKeyboardWhileReservingComposerViewport() {
+    func testComposerTogglePreservesKeyboardAndTerminalSize() {
         launchSeededSimulatorTerminal()
 
         let terminal = app.otherElements["terminal.screen"]
@@ -729,7 +802,8 @@ final class RemuxAppUITests: XCTestCase {
         guard let hiddenOpenContinuity = waitForKeyboardContinuity(owner: "none") else {
             return
         }
-        XCTAssertNotEqual(hiddenOpenContinuity.effectiveViewport, hiddenContinuity.effectiveViewport)
+        // The composer covers the bottom of the terminal, which keeps its size.
+        XCTAssertEqual(hiddenOpenContinuity.effectiveViewport, hiddenContinuity.effectiveViewport)
         XCTAssertNotEqual(hiddenOpenContinuity.bottomChrome, hiddenContinuity.bottomChrome)
 
         composerToggle.tap()
@@ -752,6 +826,11 @@ final class RemuxAppUITests: XCTestCase {
         guard let initialContinuity = waitForKeyboardContinuity(owner: "terminal") else {
             return
         }
+        XCTAssertEqual(
+            initialContinuity.effectiveViewport,
+            hiddenContinuity.effectiveViewport,
+            "The keyboard covers the terminal instead of resizing it."
+        )
 
         composerToggle.tap()
         XCTAssertTrue(composerField.waitForExistence(timeout: 3))
@@ -761,14 +840,13 @@ final class RemuxAppUITests: XCTestCase {
         }
         XCTAssertEqual(composerContinuity.willHideCount, initialContinuity.willHideCount)
         XCTAssertEqual(keyboard.frame, initialKeyboardFrame)
-        XCTAssertNotEqual(
+        XCTAssertEqual(
             composerContinuity.effectiveViewport,
             initialContinuity.effectiveViewport,
-            "Opening the composer must reserve its full height from the terminal viewport "
+            "Opening the composer covers the terminal instead of resizing it: "
                 + "from live=\(initialContinuity.liveViewport), effective=\(initialContinuity.effectiveViewport) "
                 + "to live=\(composerContinuity.liveViewport), effective=\(composerContinuity.effectiveViewport); "
-                + "bottomChrome \(initialContinuity.bottomChrome) → \(composerContinuity.bottomChrome), "
-                + "safeAreaBottom \(initialContinuity.safeAreaBottom) → \(composerContinuity.safeAreaBottom)."
+                + "bottomChrome \(initialContinuity.bottomChrome) → \(composerContinuity.bottomChrome)."
         )
         composerField.typeText("Keep this draft")
         XCTAssertEqual(composerField.value as? String, "Keep this draft")
@@ -1292,43 +1370,77 @@ final class RemuxAppUITests: XCTestCase {
     func testToolbarKeyPagesSwipeArmAndOpenShortcuts() {
         launchSeededSimulatorTerminal()
 
-        let keys = (0..<6).map { app.buttons["terminal.toolbar-key.\($0)"] }
+        let keys = (0..<9).map { app.buttons["terminal.toolbar-key.\($0)"] }
         XCTAssertEqual(keys.prefix(3).map { $0.label }, ["Control", "Escape", "Tab"])
         XCTAssertTrue(isOnShownKeyPage(keys[0]))
         XCTAssertFalse(isOnShownKeyPage(keys[3]))
         attachScreenshot(named: "toolbar-key-pages-1-keyboard-hidden")
 
-        // A swipe that starts on a key changes page instead of pressing it.
+        // A swipe that starts on a key changes page instead of pressing it. The second page answers prompts.
         swipeToolbarKeys(from: keys[1], toLeft: true)
         XCTAssertTrue(waitUntilOnShownPage(keys[3]))
-        XCTAssertEqual(keys.suffix(3).map { $0.label }, ["Shift-Tab", "Shift", "Alt"])
+        XCTAssertEqual(keys[3..<6].map { $0.label }, ["Enter", "Up Arrow", "Down Arrow"])
         XCTAssertFalse(isOnShownKeyPage(keys[0]))
         attachScreenshot(named: "toolbar-key-pages-2-keyboard-hidden")
 
-        keys[4].tap()
-        XCTAssertEqual(keys[4].value as? String, "Armed")
-        attachScreenshot(named: "toolbar-key-pages-2-shift-armed")
-        swipeToolbarKeys(from: keys[3], toLeft: false)
-        XCTAssertTrue(waitUntilOnShownPage(keys[0]))
-        swipeToolbarKeys(from: keys[0], toLeft: true)
+        swipeToolbarKeys(from: keys[4], toLeft: true)
+        XCTAssertTrue(waitUntilOnShownPage(keys[6]))
+        XCTAssertEqual(keys.suffix(3).map { $0.label }, ["Shift-Tab", "Alt", "Shift"])
+        XCTAssertFalse(isOnShownKeyPage(keys[3]))
+        attachScreenshot(named: "toolbar-key-pages-3-keyboard-hidden")
+
+        // An armed key stays armed on another page, ready for that page's keys.
+        keys[8].tap()
+        XCTAssertEqual(keys[8].value as? String, "Armed")
+        attachScreenshot(named: "toolbar-key-pages-3-shift-armed")
+        swipeToolbarKeys(from: keys[6], toLeft: false)
         XCTAssertTrue(waitUntilOnShownPage(keys[3]))
-        keys[4].tap()
-        XCTAssertNotEqual(keys[4].value as? String, "Armed")
+        XCTAssertEqual(keys[8].value as? String, "Armed")
+        attachScreenshot(named: "toolbar-key-pages-2-shift-armed-on-page-3")
+        swipeToolbarKeys(from: keys[4], toLeft: true)
+        XCTAssertTrue(waitUntilOnShownPage(keys[6]))
+        keys[8].tap()
+        XCTAssertNotEqual(keys[8].value as? String, "Armed")
 
         // Alt brings the keyboard up, as Control does.
-        keys[5].tap()
-        XCTAssertEqual(keys[5].value as? String, "Armed")
+        keys[7].tap()
+        XCTAssertEqual(keys[7].value as? String, "Armed")
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
-        keys[5].tap()
-        swipeToolbarKeys(from: keys[4], toLeft: false)
-        XCTAssertTrue(waitUntilOnShownPage(keys[0]))
+        keys[7].tap()
 
         // Every page's first key opens Shortcuts when held.
-        swipeToolbarKeys(from: keys[1], toLeft: true)
+        swipeToolbarKeys(from: keys[7], toLeft: false)
         XCTAssertTrue(waitUntilOnShownPage(keys[3]))
         keys[3].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 1.2)
         XCTAssertTrue(app.buttons["terminal.shortcuts.settings"].waitForExistence(timeout: 2))
         attachScreenshot(named: "toolbar-key-pages-2-first-key-shortcuts")
+    }
+
+    /// The keys are narrower in landscape than in portrait on a wide phone, so a page is narrower too; turning the
+    /// phone keeps the page on show whole, its first key at the group's leading edge, as it was before turning.
+    func testToolbarKeyPageStaysWholeWhenThePhoneTurns() {
+        XCUIDevice.shared.orientation = .portrait
+        addTeardownBlock { XCUIDevice.shared.orientation = .portrait }
+        launchSeededSimulatorTerminal()
+        let keys = (0..<9).map { app.buttons["terminal.toolbar-key.\($0)"] }
+        let group = app.scrollViews["terminal.toolbar-keys"]
+        XCTAssertTrue(keys[0].waitForExistence(timeout: 5))
+        swipeToolbarKeys(from: keys[1], toLeft: true)
+        XCTAssertTrue(waitUntilOnShownPage(keys[3]))
+        swipeToolbarKeys(from: keys[4], toLeft: true)
+        XCTAssertTrue(waitUntilOnShownPage(keys[6]))
+
+        func assertPageThreeWhole(_ when: String) {
+            RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+            attachScreenshot(named: "toolbar-page-3-\(when)")
+            XCTAssertEqual(keys[6].frame.minX, group.frame.minX, accuracy: 0.5, "Page 3's first key isn't at the group's edge \(when)")
+            XCTAssertEqual(keys[8].frame.maxX, group.frame.maxX, accuracy: 0.5, "Page 3's last key isn't at the group's edge \(when)")
+        }
+        assertPageThreeWhole("in portrait")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        assertPageThreeWhole("in landscape")
+        XCUIDevice.shared.orientation = .portrait
+        assertPageThreeWhole("back in portrait")
     }
 
     /// A swipe that starts on any key of the page turns the page and presses nothing: the key's press feedback starts
@@ -1426,7 +1538,10 @@ final class RemuxAppUITests: XCTestCase {
             settingsForm.swipeUp()
         }
         XCTAssertTrue(toolbarKeys.waitForExistence(timeout: 2))
-        XCTAssertEqual(toolbarKeys.value as? String, "Page 1: Control, Escape, Tab. Page 2: Shift-Tab, Shift, Alt")
+        XCTAssertEqual(
+            toolbarKeys.value as? String,
+            "Page 1: Control, Escape, Tab. Page 2: Enter, Up Arrow, Down Arrow. Page 3: Shift-Tab, Alt, Shift"
+        )
         attachScreenshot(named: "settings-toolbar-keys-row-default")
         toolbarKeys.tap()
 
@@ -1692,7 +1807,7 @@ final class RemuxAppUITests: XCTestCase {
         try launchLiveSSHAppIfConfigured(traceRuntime: true, sessionNameOverride: sessionName)
         openFirstSavedSession()
         waitForLiveTerminalReady(timeout: 60)
-        let keys = (0..<6).map { app.buttons["terminal.toolbar-key.\($0)"] }
+        let keys = (0..<9).map { app.buttons["terminal.toolbar-key.\($0)"] }
         XCTAssertTrue(keys[0].waitForExistence(timeout: 5))
 
         // Each check reads what arrives within a few seconds in raw mode and prints a marker it builds at run
@@ -1716,27 +1831,30 @@ final class RemuxAppUITests: XCTestCase {
             )
         }
 
+        // The third page holds Shift-Tab, Alt and Shift; swiping to it sends nothing.
         expectBytes("SWIPE_SENDS_NOTHING", "b\"\"") {
             swipeToolbarKeys(from: keys[1], toLeft: true)
             XCTAssertTrue(waitUntilOnShownPage(keys[3]))
+            swipeToolbarKeys(from: keys[4], toLeft: true)
+            XCTAssertTrue(waitUntilOnShownPage(keys[6]))
         }
         expectBytes("SHIFT_TAB", "b\"\\x1b[Z\"") {
-            keys[3].tap()
+            keys[6].tap()
         }
         expectBytes("ALT_B", "b\"\\x1bb\"") {
-            keys[5].tap()
+            keys[7].tap()
             app.typeText("b")
         }
         expectBytes("SHIFT_A", "b\"A\"") {
-            keys[4].tap()
+            keys[8].tap()
             app.typeText("a")
         }
         expectBytes("ALT_RETURN", "b\"\\x1b\\r\"") {
-            keys[5].tap()
+            keys[7].tap()
             app.typeText("\n")
         }
         expectBytes("HOLD_SENDS_NOTHING", "b\"\"") {
-            keys[3].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 1.2)
+            keys[6].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 1.2)
             XCTAssertTrue(app.buttons["terminal.shortcuts.settings"].waitForExistence(timeout: 2))
             app.otherElements["terminal.screen"]
                 .coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12))
@@ -3854,11 +3972,11 @@ final class RemuxAppUITests: XCTestCase {
     /// Herdr's popup on a live server, opened by a second Herdr client on the tab the phone shows, as from a
     /// Mac. The phone attaches to the popup's terminal and shows it in a frame filling the terminal area at
     /// the panes' font, with its title and the tab it is over; Tabs and Panes are held, Sessions isn't. The
-    /// popup's terminal takes the phone's grid, which the keyboard and a rotation change by rows and columns,
-    /// not text size, and keeps it while the other client types, and through a quiet minute; Home gives it
-    /// back. Typing, the composer and swipes go into it: an arrow reaches a program asking for application
-    /// cursor keys as one, a shell's history scrolls, and a program reporting the mouse gets wheel steps and a
-    /// tap as a click. A long press on a word selects it, and Copy copies it.
+    /// popup's terminal takes the phone's grid, which a rotation changes by rows and columns, not text size, and
+    /// the keyboard covers without changing; it keeps it while the other client types, and through a quiet
+    /// minute; Home gives it back. Typing, the composer and swipes go into it: an arrow reaches a program asking
+    /// for application cursor keys as one, a shell's history scrolls, and a program reporting the mouse gets wheel
+    /// steps and a tap as a click. A long press on a word selects it, and Copy copies it.
     /// btop says the grid it has is too small, with its size; Claude Code takes the phone's keys. Each
     /// popup closes when its program exits. Screens in dark, then Latte.
     /// The harness answers each `<step>.request` with `<step>.done`, and `<step>.out` for what it read:
@@ -3968,11 +4086,9 @@ final class RemuxAppUITests: XCTestCase {
         let full = try XCTUnwrap(try popupGrid("at the phone's size") { $0.columns < 80 })
         capture("f1-popup-dark")
 
-        // The keyboard takes rows, not text size; hiding it gives them back.
+        // The keyboard covers the bottom of the popup's terminal, which slides up, and takes none of its rows.
         showKeyboard()
-        let withKeyboard = try XCTUnwrap(try popupGrid("with the keyboard up") {
-            $0.rows < full.rows && $0.columns == full.columns
-        })
+        let withKeyboard = try XCTUnwrap(try popupGrid("with the keyboard up") { $0 == full })
         try assertSttySays(withKeyboard, "with the keyboard up")
         capture("f2-popup-dark-keyboard")
         hideKeyboard()
@@ -3983,7 +4099,7 @@ final class RemuxAppUITests: XCTestCase {
         let darkLandscape = try XCTUnwrap(try popupGrid("in landscape") { $0.columns > full.columns })
         capture("f2l-popup-dark-landscape")
         showKeyboard()
-        XCTAssertNotNil(try popupGrid("in landscape with the keyboard up") { $0.rows < darkLandscape.rows })
+        XCTAssertNotNil(try popupGrid("in landscape with the keyboard up") { $0 == darkLandscape })
         capture("f2lk-popup-dark-landscape-keyboard")
         hideKeyboard()
         XCUIDevice.shared.orientation = .portrait
@@ -4082,9 +4198,7 @@ final class RemuxAppUITests: XCTestCase {
         XCTAssertLessThan(landscape.rows, full.rows)
         capture("f5-popup-light-landscape")
         showKeyboard()
-        let landscapeWithKeyboard = try XCTUnwrap(try popupGrid("in landscape with the keyboard up") {
-            $0.rows < landscape.rows && $0.columns == landscape.columns
-        })
+        let landscapeWithKeyboard = try XCTUnwrap(try popupGrid("in landscape with the keyboard up") { $0 == landscape })
         try assertSttySays(landscapeWithKeyboard, "in landscape with the keyboard up")
         capture("f5k-popup-light-landscape-keyboard")
         hideKeyboard()
@@ -4219,6 +4333,44 @@ final class RemuxAppUITests: XCTestCase {
         guard let directory = configuration.captureDirectory else { return }
         let url = URL(fileURLWithPath: directory).appendingPathComponent("herdr-\(name).png")
         XCTAssertNoThrow(try screenshot.pngRepresentation.write(to: url))
+    }
+
+    func testLiveWindowSwitchKeyboardTraceWhenConfigured() throws {
+        let sessionName = try generatedLiveLatencySessionName("keyboard-switch")
+        defer { cleanupGeneratedLiveLatencySessionIfPossible(sessionName) }
+        app.launchEnvironment["REMUX_TRACE_GHOSTTY_DIAGNOSTICS"] = "1"
+        app.launchEnvironment["REMUX_TRACE_COMPOSER_PERF"] = "1"
+        try launchLiveSSHAppIfConfigured(traceRuntime: true, sessionNameOverride: sessionName)
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60)
+        sendTerminalCommand("tmux new-window -d -n second; printf 'FIRST_WINDOW\\n'")
+        let terminal = app.otherElements["terminal.screen"].firstMatch
+        let windows = app.buttons["terminal.windows"]
+        XCTAssertTrue(waitForSoftwareKeyboardOnScreen(timeout: 5))
+        RunLoop.current.run(until: Date().addingTimeInterval(2))
+        let initialContinuity = try XCTUnwrap(waitForKeyboardContinuity(owner: "terminal"))
+        attachScreenshot(named: "keyboard-switch-start")
+        for index in 0..<6 {
+            let from = terminal.coordinate(withNormalizedOffset: CGVector(dx: index % 2 == 0 ? 0.8 : 0.2, dy: 0.2))
+            let to = terminal.coordinate(withNormalizedOffset: CGVector(dx: index % 2 == 0 ? 0.2 : 0.8, dy: 0.2))
+            from.press(forDuration: 0.05, thenDragTo: to)
+            let destination = index % 2 == 0 ? "2 of 2" : "1 of 2"
+            let switched = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "label CONTAINS %@", destination), object: windows
+            )
+            XCTAssertEqual(XCTWaiter.wait(for: [switched], timeout: 15), .completed, "windows label \(windows.label)")
+            waitForLiveTerminalReady(timeout: 15)
+            XCTAssertTrue(waitForSoftwareKeyboardOnScreen(timeout: 5))
+            let continuity = try XCTUnwrap(waitForKeyboardContinuity(owner: "terminal"))
+            XCTAssertEqual(continuity.willHideCount, initialContinuity.willHideCount)
+            attachScreenshot(named: "keyboard-switch-\(index)")
+        }
+        // Only the command's output joins the marker's halves, so the typed line alone can't satisfy the capture.
+        sendTerminalCommand("printf 'REMUX_KEYBOARD_SWITCH_%s\\n' INPUT_OK")
+        recordLiveTmuxWindowPaneCaptureExpectation(
+            sessionName: sessionName, windowIndex: 1, paneIndex: 1,
+            marker: "REMUX_KEYBOARD_SWITCH_INPUT_OK"
+        )
     }
 
     func testLiveSSHKeyboardResizeTraceWhenConfigured() throws {
@@ -5605,8 +5757,31 @@ final class RemuxAppUITests: XCTestCase {
         return "zsh -fc '\(script)'"
     }
 
-    func testLiveTmuxPrefixEntersCopyModeWhenConfigured() throws {
-        let sessionName = try generatedLiveLatencySessionName("copy-mode")
+    /// A command that reads `count` keys raw from the terminal and prints REMUX_<name>_<their bytes in hex>_GAP<the
+    /// milliseconds between the last two>, and REMUX_<name>_OK when the bytes are `expectedHex`. The typed command
+    /// stays in the pane the harness checks, so the marker is built at run time and the command's own text can't
+    /// satisfy the check.
+    private func keyByteCollector(name: String, count: Int, expectedHex: String) -> String {
+        let script = [
+            #"zmodload zsh/datetime"#,
+            #"tty=/dev/tty"#,
+            #"saved=$(stty -g <$tty) || exit"#,
+            #"trap "stty $saved <$tty" EXIT"#,
+            #"stty raw -echo <$tty"#,
+            #"hex= n=0 prev= gap=0 wait=30"#,
+            "while (( n < \(count) )); do c=; IFS= read -r -k 1 -t $wait c <$tty || break; t=$EPOCHREALTIME; [[ -n $prev ]] && gap=$(( (t - prev) * 1000 )); prev=$t; hex+=$(printf %02x $(( #c ))); (( n++ )); printf . >$tty; wait=10; done",
+            #"stty $saved <$tty; trap - EXIT"#,
+            #"gap=${gap%.*}"#,
+            "print -r -- REMUX_\(name)_${hex}_GAP${gap}",
+            "if [[ $hex == \(expectedHex) ]]; then ok=O; ok+=K; print -r -- REMUX_\(name)_$ok; fi",
+        ].joined(separator: "; ")
+        return "zsh -fc '\(script)'"
+    }
+
+    /// Ctrl-B is an ordinary key in a tmux session: it reaches the program at once, and Ctrl-B then `[` reaches it as
+    /// those two keys rather than putting the pane in tmux's copy mode, which tmux doesn't draw for Remux.
+    func testLiveTmuxCtrlBReachesProgramWhenConfigured() throws {
+        let sessionName = try generatedLiveLatencySessionName("ctrl-b")
         defer {
             cleanupGeneratedLiveLatencySessionIfPossible(sessionName)
         }
@@ -5615,7 +5790,7 @@ final class RemuxAppUITests: XCTestCase {
         openFirstSavedSession()
         waitForLiveTerminalReady(timeout: 90)
 
-        sendTerminalCommand("clear; printf 'REMUX_COPY_MODE_READY\\n'")
+        sendTerminalCommand(keyByteCollector(name: "CTRLB", count: 4, expectedHex: "025b027a"))
         hideKeyboardIfPresent()
 
         let keyboard = app.buttons["terminal.keyboard"]
@@ -5631,7 +5806,18 @@ final class RemuxAppUITests: XCTestCase {
         app.typeText("[")
         RunLoop.current.run(until: Date().addingTimeInterval(1.5))
 
-        recordLiveTmuxPaneModeExpectation(sessionName: sessionName, paneIndex: 1, expectedInMode: true)
+        // A Ctrl-B on its own, then a key three seconds later: the gap the collector prints is the time between them
+        // arriving.
+        ctrl.tap()
+        waitForLiveTerminalInputReady(timeout: 10)
+        app.typeText("b")
+        RunLoop.current.run(until: Date().addingTimeInterval(3))
+        app.typeText("z")
+        RunLoop.current.run(until: Date().addingTimeInterval(2))
+        attachScreenshot(named: "ctrl-b")
+
+        recordLiveTmuxPaneCaptureExpectation(sessionName: sessionName, paneIndex: 1, marker: "REMUX_CTRLB_OK")
+        recordLiveTmuxPaneModeExpectation(sessionName: sessionName, paneIndex: 1, expectedInMode: false)
     }
 
     func testLiveWarmSSHRootReuseWhenConfigured() throws {
@@ -6277,7 +6463,6 @@ final class RemuxAppUITests: XCTestCase {
             "GHOSTTY_TRACE_FRAME_COMPLETION",
             "REMUX_DEBUG_LATENCY_PROBE",
             "REMUX_DEBUG_LATENCY_PROBE_DELAY_MS",
-            "REMUX_SCROLL_PRECISE_GAIN",
         ] {
             guard let value = processEnvironment[key] ?? harnessFields?[key] else {
                 continue

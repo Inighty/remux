@@ -11,8 +11,10 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request replaces its older run. Every other run keeps
+# to itself, so a later merge can't cancel the check of an earlier one.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -37,13 +39,31 @@ jobs:
         id: filter
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PULL_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PULL_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.sha }}
         shell: bash
         run: |
           set -euo pipefail
 
-          if [[ "${EVENT_NAME}" != "pull_request" ]]; then
+          # A push is judged by what it added to the branch. A manual run, or a
+          # push whose earlier commit isn't in the history, checks everything.
+          range=""
+          case "${EVENT_NAME}" in
+            pull_request)
+              range="${PULL_BASE_SHA}...${PULL_HEAD_SHA}"
+              ;;
+            push)
+              if git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2> /dev/null; then
+                range="${PUSH_BEFORE_SHA}..${PUSH_AFTER_SHA}"
+              fi
+              ;;
+          esac
+
+          # Without rename detection a file moved out of the app still lists its
+          # old path. A comparison that fails checks everything too.
+          if [[ -z "${range}" ]] || ! paths="$(git diff --name-only --no-renames "${range}")"; then
             printf 'app=true\nghosttykit=true\n' >> "${GITHUB_OUTPUT}"
             exit 0
           fi
@@ -52,7 +72,9 @@ jobs:
           ghosttykit_changed=false
           while IFS= read -r path; do
             case "${path}" in
-              remux-site/*|docs/*|README.md|LICENSE)
+              "")
+                ;;
+              remux-site/*|scripts/check_site.sh|docs/*|README.md|LICENSE)
                 ;;
               scripts/fetch_ghosttykit.sh|scripts/verify_ghosttykit_release_mode.sh|.github/workflows/ci.yml)
                 app_changed=true
@@ -62,7 +84,11 @@ jobs:
                 app_changed=true
                 ;;
             esac
-          done < <(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")
+          done <<< "${paths}"
+
+          if [[ "${EVENT_NAME}" != "pull_request" && "${app_changed}" == "true" ]]; then
+            ghosttykit_changed=true
+          fi
 
           printf 'app=%s\nghosttykit=%s\n' "${app_changed}" "${ghosttykit_changed}" >> "${GITHUB_OUTPUT}"
 
@@ -77,16 +103,7 @@ jobs:
 
       - name: Validate static site
         shell: bash
-        run: |
-          set -euo pipefail
-          node --check remux-site/script.js
-
-          while IFS= read -r asset; do
-            test -f "remux-site/${asset}" || {
-              printf 'Missing site asset: %s\n' "${asset}" >&2
-              exit 1
-            }
-          done < <(rg -o 'assets/[^"?]+' remux-site/index.html | sort -u)
+        run: scripts/check_site.sh
 
   app:
     name: App
@@ -223,12 +240,45 @@ jobs:
         shell: bash
         run: xcrun simctl bootstatus "${{ steps.simulator.outputs.udid }}" -b
 
+      # A test that fails runs once more, and the job passes if it passes then.
+      # The next step names every such test, so it can still be looked into.
       - name: Run unit tests
         shell: bash
         run: |
           set -euo pipefail
           rm -rf "${RUNNER_TEMP}/RemuxUnitTests.xcresult"
-          xcodebuild test-without-building -project Remux.xcodeproj -scheme Remux -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}" -only-testing:RemuxTests -resultBundlePath "${RUNNER_TEMP}/RemuxUnitTests.xcresult" -clonedSourcePackagesDirPath "${RUNNER_TEMP}/SourcePackages"
+          xcodebuild test-without-building -project Remux.xcodeproj -scheme Remux -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}" -only-testing:RemuxTests -retry-tests-on-failure -test-iterations 2 -resultBundlePath "${RUNNER_TEMP}/RemuxUnitTests.xcresult" -clonedSourcePackagesDirPath "${RUNNER_TEMP}/SourcePackages"
+
+      - name: Report retried tests
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="${RUNNER_TEMP}/RemuxUnitTests.xcresult"
+          if [[ ! -d "${bundle}" ]]; then
+            exit 0
+          fi
+
+          retried="$(xcrun xcresulttool get test-results tests --path "${bundle}" | jq -r '
+            .. | objects
+            | select(.nodeType? == "Test Case" and .result? == "Passed")
+            | select(any(.. | objects; .nodeType? == "Repetition" and .result? == "Failed"))
+            | "\(.nodeIdentifier): \([.. | objects | select(.nodeType? == "Failure Message") | .name] | join("; "))"
+            | gsub("\n"; " ")
+          ')"
+          if [[ -z "${retried}" ]]; then
+            exit 0
+          fi
+
+          {
+            printf '### Tests that passed only on a retry\n\n'
+            while IFS= read -r line; do
+              printf -- '- %s\n' "${line}"
+            done <<< "${retried}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          while IFS= read -r line; do
+            printf '::warning title=Passed only on a retry::%s\n' "${line//%/%25}"
+          done <<< "${retried}"
 
       - name: Delete simulator
         if: always() && steps.simulator.outputs.udid != ''

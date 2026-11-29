@@ -6,6 +6,11 @@ struct GhosttyPaneScrollPosition: Equatable {
     let row: UInt64
     let cellOffset: Double
 
+    /// Whether this position is further back in history, toward the oldest rows.
+    func isOlder(than other: GhosttyPaneScrollPosition) -> Bool {
+        row < other.row || (row == other.row && cellOffset < other.cellOffset)
+    }
+
     func approximatelyEquals(_ other: GhosttyPaneScrollPosition?) -> Bool {
         guard let other else { return false }
         return row == other.row && abs(cellOffset - other.cellOffset) < 0.000_001
@@ -59,32 +64,45 @@ enum GhosttyPaneScrollGeometry {
         return min(max(rawOffset, 0), max(maxContentOffsetY, 0))
     }
 
+    /// The terminal position for a scroll view offset. The scroll view rests on whole device pixels and a cell is a
+    /// whole number of them, so the offset is worked out in pixels: the scroll view resting at its end is exactly the
+    /// last row. Divided in points, an offset at rest one rounding step short of the end read as the row before it plus
+    /// 0.999999999 of a row, which pinned the terminal there, short of the bottom, so it stopped following output.
     static func position(
         forContentOffsetY contentOffsetY: CGFloat,
         cellHeight: CGFloat,
+        displayScale: CGFloat,
         state: GhosttySurfaceScrollState,
         maxContentOffsetY: CGFloat
     ) -> GhosttyPaneScrollPosition? {
-        guard cellHeight.isFinite, cellHeight > 0 else { return nil }
+        guard cellHeight.isFinite, cellHeight > 0, contentOffsetY.isFinite, maxContentOffsetY.isFinite else {
+            return nil
+        }
 
-        let clampedOffset = min(max(contentOffsetY, 0), max(maxContentOffsetY, 0))
-        let rowDouble = floor(clampedOffset / cellHeight)
+        let scale = max(displayScale.isFinite ? displayScale : 1, 1)
+        let cellPixels = max((cellHeight * scale).rounded(), 1)
+        let maxPixels = (max(maxContentOffsetY, 0) * scale).rounded()
+        let offsetPixels = min(max((contentOffsetY * scale).rounded(), 0), maxPixels)
         let maxRow = state.maxRow
-        guard rowDouble < CGFloat(maxRow) else {
+        let row = (offsetPixels / cellPixels).rounded(.down)
+        guard offsetPixels < maxPixels, row < CGFloat(maxRow) else {
             return GhosttyPaneScrollPosition(row: maxRow, cellOffset: 0)
         }
 
-        let row = min(UInt64(max(rowDouble, 0)), maxRow)
-        let fractional = Double((clampedOffset / cellHeight) - rowDouble)
         return GhosttyPaneScrollPosition(
-            row: row,
-            cellOffset: min(max(fractional, 0), 0.999_999_999)
+            row: UInt64(row),
+            cellOffset: Double((offsetPixels - row * cellPixels) / cellPixels)
         )
     }
 }
 
 @MainActor
 final class GhosttyPaneScrollContainerView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+    /// Called after the pane's surface changes where it is scrolled to.
+    var onSurfaceScrollStateChange: (() -> Void)?
+    /// Called when the user scrolls the pane back, toward older content: the pane's history, or a program's own
+    /// scrolling that takes the swipe as a mouse wheel or arrow keys.
+    var onScrollBack: (() -> Void)?
     private let scrollView = UIScrollView()
     private let contentView = UIView()
     private let rendererRecoveryImageView = UIImageView()
@@ -114,7 +132,7 @@ final class GhosttyPaneScrollContainerView: UIView, UIScrollViewDelegate, UIGest
     /// mode comes next.
     private let physicsScrollView = GhosttyScrollPhysicsView()
     private var physicsForwardingGesture = GhosttyRouteForwardingScrollGesture(
-        preciseScale: GhosttyScrollTuning.routeForwardedGain
+        preciseScale: max(UIScreen.main.scale, 1)
     )
     private var physicsDeltaBudget = GhosttyScrollDeltaBudget(unitsPerSecond: 0)
     private var physicsTailCutoff = GhosttyScrollTailCutoff()
@@ -130,12 +148,13 @@ final class GhosttyPaneScrollContainerView: UIView, UIScrollViewDelegate, UIGest
     private var lastMomentumCatchAt: TimeInterval?
     private static let momentumCatchTapWindow: TimeInterval = 0.4
 
-    /// Per-route caps on reports per second of one gesture. Each mouse-report
-    /// tick makes the remote TUI repaint, and each remote-history tick makes the
-    /// server send a new frame, so those caps stay low. An alt-screen-cursor tick
-    /// is one cursor key moving one line, so fast flicks need a higher cap.
+    /// Per-route caps on reports per second of one gesture. Each mouse-report tick makes the remote program
+    /// repaint, so that cap stays low. An alt-screen-cursor tick is one cursor key moving one line, and a
+    /// remote-history tick moves the server's history one line, which the server draws at its own frame rate
+    /// however many ticks arrive, so fast flicks on those routes need a higher cap.
     private static let maxMouseReportTicksPerSecond: Double = 60
     private static let maxAltScreenTicksPerSecond: Double = 150
+    private static let maxRemoteHistoryTicksPerSecond: Double = 180
 
     /// When this view last forwarded a scroll. A server's history position that
     /// changes soon after shows the scroll indicator; one that moves with new
@@ -173,6 +192,10 @@ final class GhosttyPaneScrollContainerView: UIView, UIScrollViewDelegate, UIGest
         self.displayScale = normalizedDisplayScale
         self.submitRouteForwardedMouseScroll = submitRouteForwardedMouseScroll
         self.submitRouteForwardedMousePosition = submitRouteForwardedMousePosition
+        // A gesture's travel is scaled by the display scale it began with.
+        if didChangeScale, isPhysicsGestureActive {
+            haltPhysicsScroll()
+        }
 
         var needsLayout = didChangeScale
         if self.surface !== surface {
@@ -181,6 +204,7 @@ final class GhosttyPaneScrollContainerView: UIView, UIScrollViewDelegate, UIGest
             )
             haltPhysicsScroll()
             self.surface?.onScrollStateChange = nil
+            self.surface?.onStopScrolling = nil
             self.surface?.onRendererRecoveryChange = nil
             resetViewportScrollInteractionState()
             self.surface = surface
@@ -193,6 +217,11 @@ final class GhosttyPaneScrollContainerView: UIView, UIScrollViewDelegate, UIGest
             surface.onScrollStateChange = { [weak self, weak surface] in
                 guard let self, self.surface === surface else { return }
                 self.synchronizeFromSurface()
+                self.onSurfaceScrollStateChange?()
+            }
+            surface.onStopScrolling = { [weak self, weak surface] in
+                guard let self, self.surface === surface else { return }
+                self.stopScrolling()
             }
             surface.onRendererRecoveryChange = { [weak self, weak surface] in
                 guard let self, self.surface === surface else { return }
@@ -230,6 +259,7 @@ final class GhosttyPaneScrollContainerView: UIView, UIScrollViewDelegate, UIGest
         guard self.surface === surface else { return }
         haltPhysicsScroll()
         surface.onScrollStateChange = nil
+        surface.onStopScrolling = nil
         surface.onRendererRecoveryChange = nil
         self.surface = nil
         submitRouteForwardedMouseScroll = nil
@@ -521,6 +551,26 @@ final class GhosttyPaneScrollContainerView: UIView, UIScrollViewDelegate, UIGest
             scrollView.isDecelerating
     }
 
+    /// Ends a scroll in motion where it is, as a touch ends a fling. A forwarded scroll sends nothing more; the pane's
+    /// own scroll stops on the position the surface shows, and a step not yet sent to the surface, never drawn, is
+    /// dropped. While a scroll moves, the scroll view leads and a position the surface takes from elsewhere waits,
+    /// so the surface's position is taken up once it stops.
+    private func stopScrolling() {
+        let isViewportMoving = isActiveViewportScrollInteraction
+        let isPhysicsMoving = isPhysicsGestureActive || physicsScrollView.isTracking || physicsScrollView.isDecelerating
+        guard isViewportMoving || isPhysicsMoving else { return }
+        GhosttyRuntimeTrace.diagnostics(
+            "scroll.stop surface=\(ghosttyDiagnosticShortID(surface?.id)) viewportMoving=\(isViewportMoving) viewportDecelerating=\(scrollView.isDecelerating) physicsMoving=\(isPhysicsMoving)"
+        )
+        haltPhysicsScroll()
+        guard isViewportMoving else { return }
+        withProgrammaticScrollSynchronization {
+            scrollView.setContentOffset(scrollView.contentOffset, animated: false)
+        }
+        isUserViewportScrolling = false
+        synchronizeFromSurface()
+    }
+
     private func finishUserViewportScroll() {
         flushPendingViewportScrollOffset()
         isUserViewportScrolling = false
@@ -546,6 +596,7 @@ final class GhosttyPaneScrollContainerView: UIView, UIScrollViewDelegate, UIGest
         guard let position = GhosttyPaneScrollGeometry.position(
             forContentOffsetY: offset.y,
             cellHeight: cellHeight(for: surface),
+            displayScale: displayScale,
             state: surface.scrollState,
             maxContentOffsetY: maxOffsetY
         ) else {
@@ -555,10 +606,12 @@ final class GhosttyPaneScrollContainerView: UIView, UIScrollViewDelegate, UIGest
         guard !position.approximatelyEquals(lastSentViewportScrollPosition) else { return false }
         lastSentViewportScrollPosition = position
 
+        let isTowardHistory = position.isOlder(than: GhosttyPaneScrollGeometry.position(for: surface.scrollState))
         surface.scrollToPosition(
             row: position.row,
             cellOffset: position.cellOffset
         )
+        if isTowardHistory { onScrollBack?() }
         return true
     }
 
@@ -587,15 +640,17 @@ final class GhosttyPaneScrollContainerView: UIView, UIScrollViewDelegate, UIGest
         )
         _ = submitRouteForwardedMousePosition?(surface.id, location, [])
 
-        let cellHeightPixels = max(cellHeight(for: surface), 1) * displayScale
-        let ticksPerSecond = surface.scrollRoute == .altScreenCursor
-            ? Self.maxAltScreenTicksPerSecond
-            : Self.maxMouseReportTicksPerSecond
-        let budgetUnitsPerSecond = ticksPerSecond
-            * cellHeightPixels
-            / physicsForwardingGesture.preciseScale
+        physicsForwardingGesture = GhosttyRouteForwardingScrollGesture(preciseScale: displayScale)
+        // A row of travel sends one report, so the report cap is that many rows of travel a second.
+        let cellHeightPoints = max(cellHeight(for: surface), 1)
+        let ticksPerSecond = switch surface.scrollRoute {
+        case .altScreenCursor: Self.maxAltScreenTicksPerSecond
+        case .remoteHistory: Self.maxRemoteHistoryTicksPerSecond
+        case .mouseReport, .viewport: Self.maxMouseReportTicksPerSecond
+        }
+        let budgetUnitsPerSecond = ticksPerSecond * cellHeightPoints
         GhosttyRuntimeTrace.diagnostics(
-            "scroll.physics budget cellPts=\(cellHeight(for: surface)) scale=\(displayScale) cellPx=\(cellHeightPixels) unitsPerSec=\(budgetUnitsPerSecond)"
+            "scroll.physics budget cellPts=\(cellHeightPoints) scale=\(displayScale) unitsPerSec=\(budgetUnitsPerSecond)"
         )
         physicsDeltaBudget.rearm(unitsPerSecond: budgetUnitsPerSecond)
         physicsTailCutoff.reset()
@@ -665,6 +720,9 @@ final class GhosttyPaneScrollContainerView: UIView, UIScrollViewDelegate, UIGest
             _ = submitRouteForwardedMouseScroll(surface.id, event)
         }
         if !events.isEmpty { lastForwardedScrollAt = now }
+        // A positive translation scrolls up, toward older content, whether the server scrolls the pane's history or
+        // the program scrolls its own.
+        if budgeted > 0, !events.isEmpty { onScrollBack?() }
     }
 
     private func endPhysicsGesture(phase: GhosttySurfacePanGesture.Phase) {
@@ -687,7 +745,11 @@ final class GhosttyPaneScrollContainerView: UIView, UIScrollViewDelegate, UIGest
         GhosttyRuntimeTrace.diagnostics(
             "scroll.physics end surface=\(ghosttyDiagnosticShortID(surface?.id)) phase=\(phase) peakGain=\(String(format: "%.2f", physicsPeakMultiplier))"
         )
-        recenterPhysicsScrollIfIdle()
+        // A drag that ends without momentum ends inside scrollViewDidEndDragging, where UIKit
+        // still reports tracking; it clears by the next main-queue turn.
+        DispatchQueue.main.async { [weak self] in
+            self?.recenterPhysicsScrollIfIdle()
+        }
     }
 
     /// Stop any tracking or deceleration immediately (route flips,

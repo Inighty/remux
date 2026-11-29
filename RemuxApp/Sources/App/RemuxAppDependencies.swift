@@ -5,7 +5,7 @@ import UIKit
 
 enum RemuxConnectionTimeouts {
     static let terminalSSHConnect: TimeAmount = .seconds(10)
-    static let tailscaleSSHAuthentication: TimeAmount = .minutes(5)
+    static let tailscaleSSHVerification: TimeAmount = .minutes(5)
     static let publicKeyInstallSSHConnect: TimeAmount = .seconds(10)
     static let tmuxControlNoResponse: TimeAmount = .seconds(15)
     static let sftpSSHConnect: TimeAmount = .seconds(15)
@@ -25,7 +25,7 @@ enum SSHAccessVerificationError: Error, Equatable, LocalizedError {
 
 struct RemuxAppDependencies: Sendable {
     private struct TailscaleSSHCheckConfiguration {
-        let authenticationTimeout: TimeAmount
+        let verificationTimeout: TimeAmount
         let onEvent: (@Sendable (TailscaleSSHCheckEvent) -> Void)?
     }
 
@@ -362,15 +362,15 @@ struct RemuxAppDependencies: Sendable {
         return SSHTmuxControlConfiguration(
             host: target.server.host,
             port: target.server.port,
-            authenticationMethod: {
-                try SSHAuthenticationMethodFactory.make(
+            prepareAuthentication: {
+                try SSHAuthenticationMethodFactory.prepare(
                     username: target.sshAuth.username,
                     credential: target.sshAuth.credential
                 )
             },
             hostKeyValidator: trustedHostStore.validator(for: target.server),
             connectTimeout: RemuxConnectionTimeouts.terminalSSHConnect,
-            authenticationTimeout: tailscaleSSHCheck?.authenticationTimeout,
+            verificationTimeout: tailscaleSSHCheck?.verificationTimeout,
             onTailscaleSSHCheck: tailscaleSSHCheck?.onEvent,
             controlNoResponseTimeout: RemuxConnectionTimeouts.tmuxControlNoResponse,
             tmuxExecutable: target.server.tmuxExecutablePath ?? "tmux",
@@ -604,15 +604,15 @@ struct RemuxAppDependencies: Sendable {
         return RemuxSSHRootConfiguration(
             host: target.server.host,
             port: target.server.port,
-            authenticationMethod: {
-                try SSHAuthenticationMethodFactory.make(
+            prepareAuthentication: {
+                try SSHAuthenticationMethodFactory.prepare(
                     username: target.sshAuth.username,
                     credential: target.sshAuth.credential
                 )
             },
             hostKeyValidator: trustedHostStore.validator(for: target.server),
             connectTimeout: connectTimeout,
-            authenticationTimeout: tailscaleSSHCheck?.authenticationTimeout,
+            verificationTimeout: tailscaleSSHCheck?.verificationTimeout,
             onTailscaleSSHCheck: tailscaleSSHCheck?.onEvent
         )
     }
@@ -633,7 +633,7 @@ struct RemuxAppDependencies: Sendable {
         }
 
         return TailscaleSSHCheckConfiguration(
-            authenticationTimeout: RemuxConnectionTimeouts.tailscaleSSHAuthentication,
+            verificationTimeout: RemuxConnectionTimeouts.tailscaleSSHVerification,
             onEvent: onEvent
         )
     }
@@ -814,7 +814,7 @@ struct RemuxAppDependencies: Sendable {
         // then GhosttyKit's `list-panes -s -F` and its four captures. The pane
         // line needs every field of that format, through pane_current_command
         // and pane_current_path, or the client rejects the attach.
-        let paneState = "%0;83;44;0;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;43;8,16;zsh;/home/demo\n"
+        let paneState = "%0;83;44;0;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;43;8,16;VT10x;zsh;/home/demo\n"
         let window = "$42 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 window-0\n"
         let transcript = "%begin 1 1 0\n%end 1 1 0\n%session-changed $42 main\n"
             + "%begin 2 2 1\n3.1\n%end 2 2 1\n"

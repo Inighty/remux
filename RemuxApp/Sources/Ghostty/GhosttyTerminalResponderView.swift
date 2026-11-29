@@ -42,6 +42,12 @@ final class GhosttyKeyboardResponderHandoff {
         guard let responder = terminalResponder as? GhosttyTerminalResponderUIView else { return .noDraft }
         return responder.resolveComposition(for: action)
     }
+
+    /// Brings the terminal's keyboard back on screen after it went away while the terminal kept focus
+    /// (`GhosttyTerminalResponderUIView.presentKeyboardAgain()`).
+    func presentTerminalKeyboardAgain() {
+        (terminalResponder as? GhosttyTerminalResponderUIView)?.presentKeyboardAgain()
+    }
 }
 
 /// What an app action, as a toolbar key, does to the terminal keyboard's unfinished composition.
@@ -163,7 +169,7 @@ enum GhosttyTerminalInputNormalizer {
 
 @MainActor
 final class GhosttyTerminalResponderUIView: UIView, UIKeyInput, UITextInputTraits {
-    override var canBecomeFirstResponder: Bool { isInputEnabled }
+    override var canBecomeFirstResponder: Bool { isInputEnabled || wantsFirstResponder }
 
     var hasText: Bool { isInputEnabled }
     var keyboardAppearance: UIKeyboardAppearance = .dark
@@ -201,7 +207,7 @@ final class GhosttyTerminalResponderUIView: UIView, UIKeyInput, UITextInputTrait
     private var isInputEnabled = false
     private var wantsFirstResponder = false
     private var activationToken = -1
-    private var pendingFirstResponderRequest = false
+    private(set) var pendingFirstResponderRequest = false
     private var responderReconciliationScheduled = false
     private var sendTextHandler: ((String) -> Bool)?
     private var sendFinishedTextHandler: ((String) -> Bool)?
@@ -295,10 +301,6 @@ final class GhosttyTerminalResponderUIView: UIView, UIKeyInput, UITextInputTrait
 
         if !isEnabled {
             cancelTrackpadGestureIfActive(reason: "disabled")
-            pendingFirstResponderRequest = false
-            self.activationToken = activationToken
-            scheduleResponderReconciliationIfNeeded(reason: "disabled")
-            return
         }
 
         guard wantsFirstResponder else {
@@ -309,7 +311,7 @@ final class GhosttyTerminalResponderUIView: UIView, UIKeyInput, UITextInputTrait
         }
 
         let activationChanged = activationToken != self.activationToken
-        let enabledChanged = !wasInputEnabled
+        let enabledChanged = isEnabled && !wasInputEnabled
         let wantsFirstResponderChanged = wantsFirstResponder != previouslyWantedFirstResponder
         let needsFirstResponderRecovery = !isFirstResponder && !pendingFirstResponderRequest
         guard activationChanged || enabledChanged || wantsFirstResponderChanged || needsFirstResponderRecovery else { return }
@@ -862,22 +864,14 @@ final class GhosttyTerminalResponderUIView: UIView, UIKeyInput, UITextInputTrait
 
     private var needsResponderReconciliation: Bool {
         if isFirstResponder {
-            return !isInputEnabled || !wantsFirstResponder || pendingFirstResponderRequest
+            return !wantsFirstResponder || pendingFirstResponderRequest
         }
 
-        return isInputEnabled && wantsFirstResponder && pendingFirstResponderRequest
+        return wantsFirstResponder && pendingFirstResponderRequest
     }
 
     private func reconcileResponderState() {
         responderReconciliationScheduled = false
-
-        guard isInputEnabled else {
-            pendingFirstResponderRequest = false
-            guard isFirstResponder else { return }
-            GhosttyRuntimeTrace.diagnostics("responder.reconcile resign disabled token=\(activationToken)")
-            _ = resignFirstResponder()
-            return
-        }
 
         guard wantsFirstResponder else {
             pendingFirstResponderRequest = false
@@ -907,10 +901,19 @@ final class GhosttyTerminalResponderUIView: UIView, UIKeyInput, UITextInputTrait
         _ = attemptFirstResponderRequest(route: "reconcile")
     }
 
+    /// The keyboard can go away while this input keeps focus, as when UIKit lowers it on its own. Asking for focus
+    /// again then does nothing, and reloading the input views is what shows the keyboard again. A focus request to the
+    /// input that already has it, as on every window switch, leaves the keyboard as it is: reloading it there makes
+    /// UIKit present the same keyboard again, with its notifications, for nothing.
+    func presentKeyboardAgain() {
+        guard isFirstResponder else { return }
+        GhosttyRuntimeTrace.perf("responder.presentKeyboardAgain token=\(activationToken)")
+        reloadInputViews()
+    }
+
     @discardableResult
     private func attemptFirstResponderRequest(route: String) -> Bool {
         if isFirstResponder {
-            reloadInputViews()
             pendingFirstResponderRequest = false
             GhosttyRuntimeTrace.perf(
                 "responder.requestFirstResponder result=true route=\(route) token=\(activationToken) firstResponder=true"
