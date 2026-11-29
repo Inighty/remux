@@ -1,0 +1,304 @@
+name: Sync Upstream (Auto-Merge with Build Gate)
+
+on:
+  schedule:
+    # Twice daily at 02:00 and 14:00 UTC (10:00 and 22:00 CST)
+    - cron: "0 2,14 * * *"
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Create GitHub Release after verified merge"
+        type: boolean
+        default: true
+      dry_run:
+        description: "Build and verify only (do not push main or create Release)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: h3nock/remux
+  UPSTREAM_BRANCH: main
+
+jobs:
+  check-merge:
+    name: Check Upstream & Dry-Run Merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      needs_sync: ${{ steps.check.outputs.needs_sync }}
+      base_sha: ${{ steps.check.outputs.base_sha }}
+      upstream_sha: ${{ steps.check.outputs.upstream_sha }}
+      upstream_short: ${{ steps.check.outputs.upstream_short }}
+      commit_count: ${{ steps.check.outputs.commit_count }}
+      touches_workflows: ${{ steps.check.outputs.touches_workflows }}
+
+    steps:
+      - name: Check out Remux
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Check upstream updates and test merge
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HAS_SYNC_PAT: ${{ secrets.SYNC_PAT != '' }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "${UPSTREAM_BRANCH}" --quiet
+
+          base_sha="$(git rev-parse HEAD)"
+          upstream_sha="$(git rev-parse "upstream/${UPSTREAM_BRANCH}")"
+          upstream_short="$(git rev-parse --short "upstream/${UPSTREAM_BRANCH}")"
+          commit_count="$(git rev-list --count "${base_sha}..${upstream_sha}")"
+
+          printf 'base_sha=%s\n' "${base_sha}" >> "${GITHUB_OUTPUT}"
+          printf 'upstream_sha=%s\n' "${upstream_sha}" >> "${GITHUB_OUTPUT}"
+          printf 'upstream_short=%s\n' "${upstream_short}" >> "${GITHUB_OUTPUT}"
+          printf 'commit_count=%s\n' "${commit_count}" >> "${GITHUB_OUTPUT}"
+
+          if [[ "${commit_count}" -eq 0 ]]; then
+            echo "Already up to date with ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (${upstream_short})."
+            printf 'Already up to date with `%s@%s` (`%s`).\n' "${UPSTREAM_REPO}" "${UPSTREAM_BRANCH}" "${upstream_short}" >> "${GITHUB_STEP_SUMMARY}"
+            printf 'needs_sync=false\n' >> "${GITHUB_OUTPUT}"
+            printf 'touches_workflows=false\n' >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          marker="<!-- sync-failed:${base_sha}:${upstream_sha} -->"
+          if [[ "${GITHUB_EVENT_NAME}" == "schedule" ]] && bash .github/scripts/sync_issue.sh has-marker "${marker}"; then
+            echo "Skipping scheduled retry: failure already reported for ${base_sha:0:8} + ${upstream_short}."
+            printf 'Skipping scheduled retry: a tracking issue is already open for `%s` + `%s`.\n' "${base_sha:0:8}" "${upstream_short}" >> "${GITHUB_STEP_SUMMARY}"
+            printf 'needs_sync=false\n' >> "${GITHUB_OUTPUT}"
+            printf 'touches_workflows=false\n' >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          commits_md="$(git log --first-parent --oneline -n 20 "${base_sha}..${upstream_sha}" | sed 's/^/- /')"
+
+          if ! git merge --no-ff -m "Dry-run merge ${UPSTREAM_REPO}@${upstream_short}" "${upstream_sha}"; then
+            conflicts="$(git diff --name-only --diff-filter=U | sed 's/^/- `/; s/$/`/')"
+            git merge --abort || true
+            cat > "${RUNNER_TEMP}/sync-conflict.md" <<EOF
+          ## 上游自动合并出现代码冲突
+
+          - **上游仓库**: \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` (\`${upstream_short}\`)
+          - **新增提交数**: ${commit_count}
+          - **当前 main**: \`${base_sha:0:8}\`
+          - **运行日志**: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          ### 冲突文件
+          ${conflicts}
+
+          ### 上游主要更新（最多展示 20 条）
+          ${commits_md}
+
+          ### 处理建议
+          请在本地执行 \`git fetch upstream && git merge upstream/${UPSTREAM_BRANCH}\` 解决冲突，并确认 iOS 17 兼容性后推送到 \`origin/main\`。
+
+          ${marker}
+          EOF
+            bash .github/scripts/sync_issue.sh report "${marker}" "${RUNNER_TEMP}/sync-conflict.md"
+            printf 'needs_sync=false\n' >> "${GITHUB_OUTPUT}"
+            printf 'touches_workflows=false\n' >> "${GITHUB_OUTPUT}"
+            exit 1
+          fi
+
+          workflow_changes="$(git diff --name-only "${base_sha}..HEAD" -- .github/workflows/ || true)"
+          touches_workflows="false"
+          if [[ -n "${workflow_changes}" ]]; then
+            touches_workflows="true"
+            if [[ "${HAS_SYNC_PAT}" != "true" && "${DRY_RUN}" != "true" ]]; then
+              wf_list="$(printf '%s\n' "${workflow_changes}" | sed 's/^/- `/; s/$/`/')"
+              cat > "${RUNNER_TEMP}/sync-workflow-perm.md" <<EOF
+          ## 上游变更涉及 GitHub Workflows，需人工推送或配置 SYNC_PAT
+
+          上游 \`${UPSTREAM_REPO}@${upstream_short}\`（共 ${commit_count} 个提交）可以无冲突合并，但变更包含以下工作流文件：
+          ${wf_list}
+
+          GitHub 默认 \`GITHUB_TOKEN\` 无权推送 \`.github/workflows/\` 文件，因此已中止自动推送（未消耗 macOS 构建时间）。
+
+          ### 处理方式（任选其一）
+          1. 在本地执行 \`git fetch upstream && git merge upstream/${UPSTREAM_BRANCH} && git push origin main\`；
+          2. 在仓库 **Settings → Secrets and variables → Actions** 中添加具有 \`contents: write\` 与 \`workflows: write\` 权限的 \`SYNC_PAT\`，然后重新运行本工作流。
+
+          - **运行日志**: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          ${marker}
+          EOF
+              bash .github/scripts/sync_issue.sh report "${marker}" "${RUNNER_TEMP}/sync-workflow-perm.md"
+              printf 'needs_sync=false\n' >> "${GITHUB_OUTPUT}"
+              printf 'touches_workflows=true\n' >> "${GITHUB_OUTPUT}"
+              exit 1
+            fi
+          fi
+
+          printf 'needs_sync=true\n' >> "${GITHUB_OUTPUT}"
+          printf 'touches_workflows=%s\n' "${touches_workflows}" >> "${GITHUB_OUTPUT}"
+          echo "Clean merge verified (${commit_count} upstream commits, touches_workflows=${touches_workflows}). Proceeding to macOS iOS 17 build gate."
+
+  verify-merge-and-release:
+    name: Verify iOS 17 Build, Merge & Release
+    needs: check-merge
+    if: needs.check-merge.outputs.needs_sync == 'true'
+    runs-on: macos-15
+    timeout-minutes: 35
+
+    steps:
+      - name: Check out Remux
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ needs.check-merge.outputs.touches_workflows == 'true' && secrets.SYNC_PAT || github.token }}
+
+      - name: Merge upstream/main locally for build verification
+        id: merge
+        env:
+          BASE_SHA: ${{ needs.check-merge.outputs.base_sha }}
+          UPSTREAM_SHA: ${{ needs.check-merge.outputs.upstream_sha }}
+          UPSTREAM_SHORT: ${{ needs.check-merge.outputs.upstream_short }}
+          COMMIT_COUNT: ${{ needs.check-merge.outputs.commit_count }}
+          TOUCHES_WORKFLOWS: ${{ needs.check-merge.outputs.touches_workflows }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          current_sha="$(git rev-parse HEAD)"
+          if [[ "${current_sha}" != "${BASE_SHA}" ]]; then
+            echo "HEAD (${current_sha}) differs from checked base (${BASE_SHA}); aborting." >&2
+            exit 1
+          fi
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "${UPSTREAM_BRANCH}" --quiet
+
+          merge_msg="Merge upstream ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (${UPSTREAM_SHORT})
+
+          Auto-synced ${COMMIT_COUNT} commit(s) from ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} after iOS 17 build verification."
+          if [[ "${TOUCHES_WORKFLOWS}" == "true" ]]; then
+            merge_msg="${merge_msg}"$'\n\n'"[skip ci]"
+          fi
+
+          git merge --no-ff -m "${merge_msg}" "${UPSTREAM_SHA}"
+          merged_sha="$(git rev-parse HEAD)"
+          printf 'merged_sha=%s\n' "${merged_sha}" >> "${GITHUB_OUTPUT}"
+
+          git log --first-parent --oneline -n 15 "${BASE_SHA}..${UPSTREAM_SHA}" | sed 's/^/- /' > "${RUNNER_TEMP}/upstream-commits.md"
+
+      - name: Build and Package Unsigned IPA (iOS 17 Gate)
+        id: build
+        uses: ./.github/actions/build-unsigned-ipa
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Remux-unsigned-ipa
+          path: ${{ steps.build.outputs.ipa_path }}
+          retention-days: 30
+
+      - name: Push verified merge commit to main
+        if: inputs.dry_run != true
+        env:
+          BASE_SHA: ${{ needs.check-merge.outputs.base_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main --quiet
+          remote_sha="$(git rev-parse origin/main)"
+          if [[ "${remote_sha}" != "${BASE_SHA}" ]]; then
+            echo "Error: origin/main advanced from ${BASE_SHA} to ${remote_sha} during build; aborting push safely." >&2
+            exit 1
+          fi
+          git push origin HEAD:main
+
+      - name: Create GitHub Release
+        id: release
+        if: inputs.dry_run != true && (github.event_name != 'workflow_dispatch' || inputs.create_release != false)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_SHORT: ${{ needs.check-merge.outputs.upstream_short }}
+          COMMIT_COUNT: ${{ needs.check-merge.outputs.commit_count }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          extra_notes="#### Upstream Sync
+          - Synced **${COMMIT_COUNT}** commit(s) from \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` (\`${UPSTREAM_SHORT}\`)
+
+          $(cat "${RUNNER_TEMP}/upstream-commits.md")"
+          bash .github/scripts/publish_ipa_release.sh \
+            "${{ steps.build.outputs.ipa_path }}" \
+            "${{ steps.merge.outputs.merged_sha }}" \
+            "${extra_notes}"
+
+      - name: Close open tracking issue and write summary
+        if: inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_SHORT: ${{ needs.check-merge.outputs.upstream_short }}
+          COMMIT_COUNT: ${{ needs.check-merge.outputs.commit_count }}
+          MERGED_SHA: ${{ steps.merge.outputs.merged_sha }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_URL: ${{ steps.release.outputs.url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "${RUNNER_TEMP}/sync-success.md" <<EOF
+          ## 上游自动同步已完成
+
+          - **上游版本**: \`${UPSTREAM_REPO}@${UPSTREAM_SHORT}\`（${COMMIT_COUNT} 个提交）
+          - **合并提交**: \`${MERGED_SHA}\`
+          - **Release**: ${RELEASE_URL:-未创建}
+          EOF
+          cat "${RUNNER_TEMP}/sync-success.md" >> "${GITHUB_STEP_SUMMARY}"
+          bash .github/scripts/sync_issue.sh close "${RUNNER_TEMP}/sync-success.md"
+
+      - name: Report build failure without modifying main
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_SHA: ${{ needs.check-merge.outputs.base_sha }}
+          UPSTREAM_SHA: ${{ needs.check-merge.outputs.upstream_sha }}
+          UPSTREAM_SHORT: ${{ needs.check-merge.outputs.upstream_short }}
+          COMMIT_COUNT: ${{ needs.check-merge.outputs.commit_count }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          marker="<!-- sync-failed:${BASE_SHA}:${UPSTREAM_SHA} -->"
+          commits_md="$(cat "${RUNNER_TEMP}/upstream-commits.md" 2>/dev/null || echo '- (unavailable)')"
+          cat > "${RUNNER_TEMP}/sync-build-failed.md" <<EOF
+          ## 上游合并后 iOS 17 编译失败（已自动中止，\`main\` 未受影响）
+
+          上游 \`${UPSTREAM_REPO}@${UPSTREAM_SHORT}\`（共 ${COMMIT_COUNT} 个提交）虽然无 Git 冲突，但 iOS 17 无签名构建未通过（常见原因为上游引入了未加 \`#available(iOS 18.0, *)\` 保护的新 API 或依赖变化）。
+
+          - **当前 main（未修改）**: \`${BASE_SHA:0:8}\`
+          - **上游提交**: \`${UPSTREAM_SHORT}\`
+          - **失败构建日志**: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          ### 上游主要更新（最多展示 15 条）
+          ${commits_md}
+
+          ${marker}
+          EOF
+          bash .github/scripts/sync_issue.sh report "${marker}" "${RUNNER_TEMP}/sync-build-failed.md"
