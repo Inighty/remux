@@ -13,7 +13,11 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        if [ -d "/Applications/Xcode_26.3.app" ]; then
+        if [ -d "/Applications/Xcode_26.4.1.app" ]; then
+          sudo xcode-select --switch "/Applications/Xcode_26.4.1.app"
+        elif [ -d "/Applications/Xcode_26.4.app" ]; then
+          sudo xcode-select --switch "/Applications/Xcode_26.4.app"
+        elif [ -d "/Applications/Xcode_26.3.app" ]; then
           sudo xcode-select --switch "/Applications/Xcode_26.3.app"
         elif [ -d "/Applications/Xcode_26.2.app" ]; then
           sudo xcode-select --switch "/Applications/Xcode_26.2.app"
