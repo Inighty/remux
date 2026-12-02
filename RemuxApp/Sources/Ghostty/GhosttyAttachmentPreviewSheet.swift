@@ -552,23 +552,3 @@ private struct GhosttyAttachmentPreviewThumbnail: View {
         .frame(width: 48, height: 48)
     }
 }
-
-fileprivate extension View {
-    @ViewBuilder
-    func navigationContainerClearBackground() -> some View {
-        if #available(iOS 18.0, *) {
-            self.containerBackground(.clear, for: .navigation)
-        } else {
-            self
-        }
-    }
-
-    @ViewBuilder
-    func defaultScrollAnchorCenter() -> some View {
-        if #available(iOS 18.0, *) {
-            self.defaultScrollAnchor(.center, for: .alignment)
-        } else {
-            self.defaultScrollAnchor(.center)
-        }
-    }
-}

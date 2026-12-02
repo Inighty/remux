@@ -520,7 +520,7 @@ private struct TerminalToolbarKeyPanelPage<Content: View>: View {
         .scrollBounceBehavior(.basedOnSize)
         // Each page shows the sheet's own surface, as the app's other sheets' pages do; otherwise iOS lays a page
         // background over it that is lighter than the sheet at half height.
-        .toolbarKeysNavigationContainerClearBackground()
+        .navigationContainerClearBackground()
         // The content and the navigation bar over it.
         .toolbarKeysFittedHeightChange(
             onScrollHeight: { onFittedHeightChange($0) },
@@ -854,53 +854,6 @@ private extension View {
     /// Sets a legend on its key's centre line by its letters, as its type places it.
     func keyCentre(_ type: TerminalKeyboardLegendType) -> some View {
         alignmentGuide(VerticalAlignment.center) { $0[.firstTextBaseline] - type.centreAboveBaseline }
-    }
-
-    @MainActor @ViewBuilder
-    func toolbarKeysScrollInsetReveal(action: @escaping @MainActor () -> Void) -> some View {
-        if #available(iOS 18.0, *) {
-            onScrollGeometryChange(for: CGFloat.self) { $0.contentInsets.bottom } action: { _, _ in
-                action()
-            }
-        } else {
-            self
-        }
-    }
-
-    @MainActor @ViewBuilder
-    func toolbarKeysNavigationContainerClearBackground() -> some View {
-        if #available(iOS 18.0, *) {
-            containerBackground(.clear, for: .navigation)
-        } else {
-            self
-        }
-    }
-
-    @MainActor @ViewBuilder
-    func toolbarKeysMeasureContentHeightIfNeeded(action: @escaping @MainActor (CGFloat) -> Void) -> some View {
-        if #available(iOS 18.0, *) {
-            self
-        } else {
-            onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                action(height)
-            }
-        }
-    }
-
-    @MainActor @ViewBuilder
-    func toolbarKeysFittedHeightChange(
-        onScrollHeight: @escaping @MainActor (CGFloat) -> Void,
-        onTopInset: @escaping @MainActor (CGFloat) -> Void
-    ) -> some View {
-        if #available(iOS 18.0, *) {
-            onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height + $0.contentInsets.top } action: { _, height in
-                onScrollHeight(height)
-            }
-        } else {
-            onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { inset in
-                onTopInset(inset)
-            }
-        }
     }
 }
 

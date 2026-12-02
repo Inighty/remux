@@ -18,6 +18,7 @@ on:
 permissions:
   contents: write
   issues: write
+  pull-requests: write
 
 concurrency:
   group: sync-upstream-main
@@ -77,15 +78,21 @@ jobs:
           if [[ "${commit_count}" -eq 0 ]]; then
             echo "Already up to date with ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (${upstream_short})."
             printf 'Already up to date with `%s@%s` (`%s`).\n' "${UPSTREAM_REPO}" "${UPSTREAM_BRANCH}" "${upstream_short}" >> "${GITHUB_STEP_SUMMARY}"
+            if [[ "${DRY_RUN}" != "true" ]]; then
+              bash .github/scripts/sync_pr.sh close || true
+            fi
             printf 'needs_sync=false\n' >> "${GITHUB_OUTPUT}"
             printf 'touches_workflows=false\n' >> "${GITHUB_OUTPUT}"
             exit 0
           fi
 
           marker="<!-- sync-failed:${base_sha}:${upstream_sha} -->"
-          if [[ "${GITHUB_EVENT_NAME}" == "schedule" ]] && bash .github/scripts/sync_issue.sh has-marker "${marker}"; then
+          if [[ "${GITHUB_EVENT_NAME}" == "schedule" ]] && (
+            bash .github/scripts/sync_issue.sh has-marker "${marker}" ||
+            bash .github/scripts/sync_pr.sh has-marker "${marker}"
+          ); then
             echo "Skipping scheduled retry: failure already reported for ${base_sha:0:8} + ${upstream_short}."
-            printf 'Skipping scheduled retry: a tracking issue is already open for `%s` + `%s`.\n' "${base_sha:0:8}" "${upstream_short}" >> "${GITHUB_STEP_SUMMARY}"
+            printf 'Skipping scheduled retry: a tracking issue or PR is already open for `%s` + `%s`.\n' "${base_sha:0:8}" "${upstream_short}" >> "${GITHUB_STEP_SUMMARY}"
             printf 'needs_sync=false\n' >> "${GITHUB_OUTPUT}"
             printf 'touches_workflows=false\n' >> "${GITHUB_OUTPUT}"
             exit 0
@@ -94,9 +101,16 @@ jobs:
           commits_md="$(git log --first-parent --oneline -n 20 "${base_sha}..${upstream_sha}" | sed 's/^/- /')"
 
           if ! git merge --no-ff -m "Dry-run merge ${UPSTREAM_REPO}@${upstream_short}" "${upstream_sha}"; then
-            conflicts="$(git diff --name-only --diff-filter=U | sed 's/^/- `/; s/$/`/')"
-            git merge --abort || true
-            cat > "${RUNNER_TEMP}/sync-conflict.md" <<EOF
+            unmerged="$(git diff --name-only --diff-filter=U)"
+            if [[ "${unmerged}" == "Remux.xcodeproj/project.pbxproj" ]]; then
+              echo "Auto-resolving Remux.xcodeproj/project.pbxproj conflict (will regenerate with xcodegen on macOS)."
+              git checkout --theirs Remux.xcodeproj/project.pbxproj
+              git add Remux.xcodeproj/project.pbxproj
+              git commit --no-edit
+            else
+              conflicts="$(printf '%s\n' "${unmerged}" | sed 's/^/- `/; s/$/`/')"
+              git merge --abort || true
+              cat > "${RUNNER_TEMP}/sync-conflict.md" <<EOF
           ## 上游自动合并出现代码冲突
 
           - **上游仓库**: \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` (\`${upstream_short}\`)
@@ -111,14 +125,20 @@ jobs:
           ${commits_md}
 
           ### 处理建议
-          请在本地执行 \`git fetch upstream && git merge upstream/${UPSTREAM_BRANCH}\` 解决冲突，并确认 iOS 17 兼容性后推送到 \`origin/main\`。
+          - 若已生成 \`sync/upstream-pending\` PR，可直接在 GitHub PR 页面解决冲突并合并；
+          - 或在本地执行 \`git fetch upstream && git merge upstream/${UPSTREAM_BRANCH}\` 解决冲突并确认 iOS 17 兼容性后推送到 \`origin/main\`。
 
           ${marker}
           EOF
-            bash .github/scripts/sync_issue.sh report "${marker}" "${RUNNER_TEMP}/sync-conflict.md"
-            printf 'needs_sync=false\n' >> "${GITHUB_OUTPUT}"
-            printf 'touches_workflows=false\n' >> "${GITHUB_OUTPUT}"
-            exit 1
+              bash .github/scripts/sync_issue.sh report "${marker}" "${RUNNER_TEMP}/sync-conflict.md"
+              wf_in_upstream="$(git diff --name-only "${base_sha}..${upstream_sha}" -- .github/workflows/ || true)"
+              if [[ "${DRY_RUN}" != "true" && ( -z "${wf_in_upstream}" || "${HAS_SYNC_PAT}" == "true" ) ]]; then
+                bash .github/scripts/sync_pr.sh open-ref "${upstream_sha}" "${RUNNER_TEMP}/sync-conflict.md" || true
+              fi
+              printf 'needs_sync=false\n' >> "${GITHUB_OUTPUT}"
+              printf 'touches_workflows=false\n' >> "${GITHUB_OUTPUT}"
+              exit 1
+            fi
           fi
 
           workflow_changes="$(git diff --name-only "${base_sha}..HEAD" -- .github/workflows/ || true)"
@@ -201,7 +221,18 @@ jobs:
             merge_msg="${merge_msg}"$'\n\n'"[skip ci]"
           fi
 
-          git merge --no-ff -m "${merge_msg}" "${UPSTREAM_SHA}"
+          if ! git merge --no-ff -m "${merge_msg}" "${UPSTREAM_SHA}"; then
+            unmerged="$(git diff --name-only --diff-filter=U)"
+            if [[ "${unmerged}" == "Remux.xcodeproj/project.pbxproj" ]]; then
+              git checkout --theirs Remux.xcodeproj/project.pbxproj
+              git add Remux.xcodeproj/project.pbxproj
+              git commit --no-edit
+            else
+              echo "Unexpected merge conflict in ${unmerged}; aborting." >&2
+              git merge --abort || true
+              exit 1
+            fi
+          fi
           merged_sha="$(git rev-parse HEAD)"
           printf 'merged_sha=%s\n' "${merged_sha}" >> "${GITHUB_OUTPUT}"
 
@@ -219,12 +250,21 @@ jobs:
           retention-days: 30
 
       - name: Push verified merge commit to main
+        id: push
         if: inputs.dry_run != true
         env:
           BASE_SHA: ${{ needs.check-merge.outputs.base_sha }}
         shell: bash
         run: |
           set -euo pipefail
+          if ! git diff --quiet -- Remux.xcodeproj; then
+            echo "Updating Remux.xcodeproj from xcodegen output in merge commit..."
+            git add Remux.xcodeproj
+            git commit --amend --no-edit
+          fi
+          pushed_sha="$(git rev-parse HEAD)"
+          printf 'pushed_sha=%s\n' "${pushed_sha}" >> "${GITHUB_OUTPUT}"
+
           git fetch origin main --quiet
           remote_sha="$(git rev-parse origin/main)"
           if [[ "${remote_sha}" != "${BASE_SHA}" ]]; then
@@ -249,7 +289,7 @@ jobs:
           $(cat "${RUNNER_TEMP}/upstream-commits.md")"
           bash .github/scripts/publish_ipa_release.sh \
             "${{ steps.build.outputs.ipa_path }}" \
-            "${{ steps.merge.outputs.merged_sha }}" \
+            "${{ steps.push.outputs.pushed_sha || steps.merge.outputs.merged_sha }}" \
             "${extra_notes}"
 
       - name: Close open tracking issue and write summary
@@ -258,7 +298,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           UPSTREAM_SHORT: ${{ needs.check-merge.outputs.upstream_short }}
           COMMIT_COUNT: ${{ needs.check-merge.outputs.commit_count }}
-          MERGED_SHA: ${{ steps.merge.outputs.merged_sha }}
+          MERGED_SHA: ${{ steps.push.outputs.pushed_sha || steps.merge.outputs.merged_sha }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
           RELEASE_URL: ${{ steps.release.outputs.url }}
         shell: bash
@@ -273,15 +313,20 @@ jobs:
           EOF
           cat "${RUNNER_TEMP}/sync-success.md" >> "${GITHUB_STEP_SUMMARY}"
           bash .github/scripts/sync_issue.sh close "${RUNNER_TEMP}/sync-success.md"
+          bash .github/scripts/sync_pr.sh close "${RUNNER_TEMP}/sync-success.md" || true
 
       - name: Report build failure without modifying main
         if: failure()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HAS_SYNC_PAT: ${{ secrets.SYNC_PAT != '' }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+          TOUCHES_WORKFLOWS: ${{ needs.check-merge.outputs.touches_workflows }}
           BASE_SHA: ${{ needs.check-merge.outputs.base_sha }}
           UPSTREAM_SHA: ${{ needs.check-merge.outputs.upstream_sha }}
           UPSTREAM_SHORT: ${{ needs.check-merge.outputs.upstream_short }}
           COMMIT_COUNT: ${{ needs.check-merge.outputs.commit_count }}
+          MERGED_SHA: ${{ steps.merge.outputs.merged_sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -302,3 +347,10 @@ jobs:
           ${marker}
           EOF
           bash .github/scripts/sync_issue.sh report "${marker}" "${RUNNER_TEMP}/sync-build-failed.md"
+          if [[ "${DRY_RUN}" != "true" && -n "${MERGED_SHA}" && ( "${TOUCHES_WORKFLOWS}" != "true" || "${HAS_SYNC_PAT}" == "true" ) ]]; then
+            if ! git diff --quiet -- Remux.xcodeproj; then
+              git add Remux.xcodeproj
+              git commit --amend --no-edit || true
+            fi
+            bash .github/scripts/sync_pr.sh open-ref HEAD "${RUNNER_TEMP}/sync-build-failed.md" || true
+          fi

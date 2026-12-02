@@ -66,6 +66,24 @@ runs:
         set -euo pipefail
         xcodegen generate
 
+    - name: Configure Release Metadata in Info.plist
+      id: metadata
+      shell: bash
+      run: |
+        set -euo pipefail
+        eval "$(bash .github/scripts/resolve_release_version.sh --exports)"
+        plist="RemuxApp/Info.plist"
+        set_plist() {
+          local key="$1" type="$2" val="$3"
+          /usr/libexec/PlistBuddy -c "Delete :${key}" "${plist}" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :${key} ${type} ${val}" "${plist}"
+        }
+        set_plist "RemuxReleaseTag" "string" "${RELEASE_TAG}"
+        set_plist "UIFileSharingEnabled" "bool" "true"
+        set_plist "LSSupportsOpeningDocumentsInPlace" "bool" "true"
+        printf 'release_tag=%s\n' "${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
+        printf 'marketing_version=%s\n' "${RELEASE_MARKETING_VERSION}" >> "${GITHUB_OUTPUT}"
+
     - name: Restore Swift packages cache
       uses: actions/cache@v4
       with:
@@ -77,6 +95,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        trap 'git checkout -- RemuxApp/Info.plist 2>/dev/null || true' EXIT
         xcodebuild clean build \
           -project Remux.xcodeproj \
           -scheme Remux \
@@ -84,6 +103,7 @@ runs:
           -destination 'generic/platform=iOS' \
           -derivedDataPath build/DerivedData \
           -clonedSourcePackagesDirPath "${RUNNER_TEMP}/SourcePackages" \
+          MARKETING_VERSION="${{ steps.metadata.outputs.marketing_version }}" \
           CODE_SIGNING_ALLOWED=NO \
           CODE_SIGNING_REQUIRED=NO \
           CODE_SIGN_IDENTITY="" \

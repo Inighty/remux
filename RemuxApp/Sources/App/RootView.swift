@@ -2288,6 +2288,8 @@ private struct TerminalSettingsView: View {
                 )
             }
             .libraryHomeListRowSurface()
+
+            RemuxUpdateSettingsSection()
         }
         .libraryHomeGroupedScrollBackground()
         .navigationTitle("Settings")

@@ -744,21 +744,17 @@ private struct GhosttyKeyboardKeyButton: View {
     @State private var didHold = false
     private let discDiameter = GhosttyKeyboardChromeSizing.keyDiscDiameter
 
-    @ViewBuilder
-    private var armedBackground: some View {
-        if isArmed {
-            Circle()
-                .fill(GhosttyPhoneChromePalette.armedKeyFill)
-                .frame(width: discDiameter, height: discDiameter)
-        }
-    }
-
     var body: some View {
-        let labelColor = isArmed ? GhosttyPhoneChromePalette.armedKeyLabel : GhosttyPhoneChromePalette.chromeForeground
         TerminalToolbarKeyLabelView(label: label)
-            .foregroundStyle(labelColor)
+            .foregroundStyle(isArmed ? GhosttyPhoneChromePalette.armedKeyLabel : GhosttyPhoneChromePalette.chromeForeground)
             .frame(width: width, height: height)
-            .background(armedBackground)
+            .background {
+                if isArmed {
+                    Circle()
+                        .fill(GhosttyPhoneChromePalette.armedKeyFill)
+                        .frame(width: discDiameter, height: discDiameter)
+                }
+            }
             // Pressed the way every other button on the bar is: a disc that fills the key, so it holds the widest label.
             .ghosttyToolbarButtonSurface(isPressed: isPressed, isEnabled: isEnabled)
             .scaleEffect(isPressed && isEnabled ? 0.96 : 1)
@@ -818,7 +814,7 @@ private struct GhosttyKeyboardKeyButton: View {
 /// Reports a finger going down on the view at once, and lifting or travelling past `maximumDistance`. Other gestures,
 /// the page scroll view's swipe among them, recognize alongside it.
 @available(iOS 18.0, *)
-private struct GhosttyKeyPressGesture: UIGestureRecognizerRepresentable {
+struct GhosttyKeyPressGesture: UIGestureRecognizerRepresentable {
     let maximumDistance: CGFloat
     let onChange: (Bool) -> Void
 
@@ -1018,55 +1014,5 @@ enum GhosttyPhoneChromePalette {
 extension View {
     func ghosttyTerminalChromePresentation(_ colorScheme: ColorScheme) -> some View {
         preferredColorScheme(colorScheme)
-    }
-
-    @ViewBuilder
-    fileprivate func ghosttyKeyPressPressGesture(
-        isEnabled: Bool,
-        onLongPress: (() -> Void)?,
-        isPressed: Binding<Bool>,
-        didHold: Binding<Bool>
-    ) -> some View {
-        if #available(iOS 18.0, *) {
-            self.gesture(
-                GhosttyKeyPressGesture(maximumDistance: 18) { pressing in
-                    guard isEnabled else {
-                        isPressed.wrappedValue = false
-                        return
-                    }
-                    if pressing {
-                        didHold.wrappedValue = false
-                        if onLongPress == nil {
-                            Haptic.keyboardPress()
-                        } else {
-                            Haptic.prepareKeyHold()
-                        }
-                    }
-                    isPressed.wrappedValue = pressing
-                }
-            )
-        } else {
-            self.simultaneousGesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        guard isEnabled else {
-                            isPressed.wrappedValue = false
-                            return
-                        }
-                        if !isPressed.wrappedValue {
-                            didHold.wrappedValue = false
-                            if onLongPress == nil {
-                                Haptic.keyboardPress()
-                            } else {
-                                Haptic.prepareKeyHold()
-                            }
-                            isPressed.wrappedValue = true
-                        }
-                    }
-                    .onEnded { _ in
-                        isPressed.wrappedValue = false
-                    }
-            )
-        }
     }
 }
