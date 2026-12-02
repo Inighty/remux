@@ -523,7 +523,7 @@ private struct TerminalToolbarKeyPanelPage<Content: View>: View {
         .toolbarKeysNavigationContainerClearBackground()
         // The content and the navigation bar over it.
         .toolbarKeysFittedHeightChange(
-            onScrollHeight: onFittedHeightChange,
+            onScrollHeight: { onFittedHeightChange($0) },
             onTopInset: { inset in
                 topInset = inset
                 if contentHeight > 0 {
