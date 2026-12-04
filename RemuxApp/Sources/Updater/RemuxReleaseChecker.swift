@@ -8,6 +8,21 @@ enum RemuxReleaseChecker {
         let displayVersion: String
         let url: URL
         let ipaURL: URL?
+        let changelog: [String]
+
+        init(
+            tagName: String,
+            displayVersion: String,
+            url: URL,
+            ipaURL: URL?,
+            changelog: [String] = []
+        ) {
+            self.tagName = tagName
+            self.displayVersion = displayVersion
+            self.url = url
+            self.ipaURL = ipaURL
+            self.changelog = changelog
+        }
     }
 
     struct ReleaseVersion: Comparable, Equatable, Sendable {
@@ -116,12 +131,16 @@ enum RemuxReleaseChecker {
         return ReleaseVersion(raw: currentShortVersion) ?? ReleaseVersion(numbers: [0], build: nil)
     }
 
-    static func latest(session: URLSession = .shared) async throws -> Release {
+    static func latest(
+        session: URLSession = .shared,
+        installedTag: String? = RemuxReleaseChecker.installedReleaseTag
+    ) async throws -> Release {
         var request = URLRequest(url: latestReleaseAPIURL)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 15
 
         var lastError: Error?
+        var release: Release?
         for attempt in 0..<3 {
             do {
                 let (data, response) = try await session.data(for: request)
@@ -129,13 +148,61 @@ enum RemuxReleaseChecker {
                    !(200...299).contains(httpResponse.statusCode) {
                     throw CheckError.invalidHTTPStatus(httpResponse.statusCode)
                 }
-                return try parseRelease(from: data)
+                release = try parseRelease(from: data)
+                break
             } catch let urlError as URLError where isTransientNetworkError(urlError) && attempt < 2 {
                 lastError = urlError
                 try await Task.sleep(nanoseconds: 500_000_000)
             }
         }
-        throw lastError ?? CheckError.invalidPayload
+        guard let parsedRelease = release else {
+            throw lastError ?? CheckError.invalidPayload
+        }
+
+        if let installedTag,
+           installedTag != parsedRelease.tagName,
+           isNewer(parsedRelease),
+           let compareChanges = await fetchCompareChangelog(
+               from: installedTag,
+               to: parsedRelease.tagName,
+               session: session
+           ),
+           !compareChanges.isEmpty {
+            return Release(
+                tagName: parsedRelease.tagName,
+                displayVersion: parsedRelease.displayVersion,
+                url: parsedRelease.url,
+                ipaURL: parsedRelease.ipaURL,
+                changelog: compareChanges
+            )
+        }
+        return parsedRelease
+    }
+
+    private static func fetchCompareChangelog(
+        from baseTag: String,
+        to headTag: String,
+        session: URLSession
+    ) async -> [String]? {
+        let allowed = CharacterSet.urlPathAllowed
+        guard let encodedBase = baseTag.addingPercentEncoding(withAllowedCharacters: allowed),
+              let encodedHead = headTag.addingPercentEncoding(withAllowedCharacters: allowed),
+              let compareURL = URL(string: "https://api.github.com/repos/\(repositorySlug)/compare/\(encodedBase)...\(encodedHead)")
+        else {
+            return nil
+        }
+
+        var request = URLRequest(url: compareURL)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.timeoutInterval = 8
+
+        guard let (data, response) = try? await session.data(for: request),
+              let httpResponse = response as? HTTPURLResponse,
+              (200...299).contains(httpResponse.statusCode)
+        else {
+            return nil
+        }
+        return parseCompareCommits(from: data)
     }
 
     static func isTransientNetworkError(_ error: Error) -> Bool {
@@ -175,8 +242,119 @@ enum RemuxReleaseChecker {
             tagName: tag,
             displayVersion: formatDisplayVersion(fromTag: tag),
             url: htmlURL,
-            ipaURL: ipaURL
+            ipaURL: ipaURL,
+            changelog: extractReleaseNotes(from: object["body"] as? String)
         )
+    }
+
+    static func parseCompareCommits(from data: Data, limit: Int = 25) -> [String] {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let commits = object["commits"] as? [[String: Any]]
+        else {
+            return []
+        }
+
+        let messages: [String] = commits.compactMap { entry in
+            guard let commit = entry["commit"] as? [String: Any],
+                  let message = commit["message"] as? String
+            else {
+                return nil
+            }
+            let firstLine = message
+                .split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: true)
+                .first
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard let firstLine, !firstLine.isEmpty else { return nil }
+            return firstLine
+        }
+
+        let nonMerge = messages.filter { line in
+            !line.hasPrefix("Merge pull request ")
+                && !line.hasPrefix("Merge upstream ")
+                && !line.hasPrefix("Merge branch ")
+                && !line.hasPrefix("Merge remote-tracking ")
+        }
+
+        let selected = nonMerge.isEmpty ? messages : nonMerge
+        var uniqueReversed: [String] = []
+        var seen: Set<String> = []
+        for line in selected.reversed() where seen.insert(line).inserted {
+            uniqueReversed.append(line)
+        }
+
+        if uniqueReversed.count > limit {
+            let extraCount = uniqueReversed.count - limit
+            return Array(uniqueReversed.prefix(limit)) + ["… and \(extraCount) more commit(s)"]
+        }
+        return uniqueReversed
+    }
+
+    static func extractReleaseNotes(from body: String?) -> [String] {
+        guard let body else { return [] }
+        let lines = body.components(separatedBy: .newlines)
+
+        let preferredHeaders = [
+            "#### Upstream Sync",
+            "#### What's Changed",
+            "### What's Changed",
+            "#### Changelog",
+            "### Changelog"
+        ]
+
+        var collecting = false
+        var collected: [String] = []
+
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if preferredHeaders.contains(where: { trimmed.caseInsensitiveCompare($0) == .orderedSame }) {
+                collecting = true
+                continue
+            }
+            if collecting {
+                if trimmed.hasPrefix("#") || trimmed == "---" {
+                    break
+                }
+                if let cleaned = cleanBulletLine(trimmed) {
+                    collected.append(cleaned)
+                }
+            }
+        }
+
+        if !collected.isEmpty {
+            return collected
+        }
+
+        // Fallback for custom release bodies without known headers: strip boilerplate sections.
+        var skipSection = false
+        var fallback: [String] = []
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#") {
+                let lower = trimmed.lowercased()
+                skipSection = lower.contains("安装包直接下载")
+                    || lower.contains("remux ios client")
+                    || lower.contains("sideloading")
+                continue
+            }
+            if skipSection || trimmed.isEmpty || trimmed == "---" {
+                continue
+            }
+            if let cleaned = cleanBulletLine(trimmed) {
+                fallback.append(cleaned)
+            }
+        }
+        return fallback
+    }
+
+    private static func cleanBulletLine(_ line: String) -> String? {
+        var text = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if text.hasPrefix("- ") || text.hasPrefix("* ") {
+            text = String(text.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        }
+        text = text.replacingOccurrences(of: "**", with: "")
+        text = text.replacingOccurrences(of: "`", with: "")
+        return text.isEmpty ? nil : text
     }
 
     static func isNewer(_ remoteTag: String, than localTagOrVersion: String) -> Bool {

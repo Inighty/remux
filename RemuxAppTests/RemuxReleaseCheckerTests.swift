@@ -64,4 +64,48 @@ final class RemuxReleaseCheckerTests: XCTestCase {
             "https://gh.example.com/https://github.com/Inighty/remux/releases/download/v0.1.0-build.13/Remux.ipa"
         )
     }
+
+    func testExtractReleaseNotesSkipsBoilerplateAndKeepsChanges() {
+        let body = """
+        ### 📥 安装包直接下载
+        - 👉 [点此直接下载 Remux.ipa](https://example.com/Remux.ipa)
+
+        ---
+        ### Remux iOS Client (Unsigned IPA)
+        - **Target OS**: iOS 17.0 or later
+
+        #### Upstream Sync
+        - Synced **2** commit(s) from `h3nock/remux@main` (`68384da2`)
+        - ee2544ff pin GhosttyKit ghosttykit-20261203
+
+        #### Sideloading & Updates
+        - Install using TrollStore
+        """
+        XCTAssertEqual(
+            RemuxReleaseChecker.extractReleaseNotes(from: body),
+            [
+                "Synced 2 commit(s) from h3nock/remux@main (68384da2)",
+                "ee2544ff pin GhosttyKit ghosttykit-20261203"
+            ]
+        )
+    }
+
+    func testParseCompareCommitsFiltersMergeCommitsAndOrdersNewestFirst() {
+        let json = """
+        {
+          "commits": [
+            { "commit": { "message": "tmux: draw each pane at tmux's rectangle for it\\n\\ndetails" } },
+            { "commit": { "message": "Merge pull request #296 from h3nock/fix/tmux-pane-place" } },
+            { "commit": { "message": "pin GhosttyKit ghosttykit-20261203" } }
+          ]
+        }
+        """
+        XCTAssertEqual(
+            RemuxReleaseChecker.parseCompareCommits(from: Data(json.utf8)),
+            [
+                "pin GhosttyKit ghosttykit-20261203",
+                "tmux: draw each pane at tmux's rectangle for it"
+            ]
+        )
+    }
 }

@@ -33,6 +33,14 @@ EOF
 
 if [[ -n "${extra_notes}" ]]; then
   notes="${notes}"$'\n\n'"${extra_notes}"
+else
+  prev_tag="$(git describe --tags --abbrev=0 --match 'v*' "${target_sha}^" 2>/dev/null || true)"
+  if [[ -n "${prev_tag}" ]]; then
+    changes_md="$(git log --no-merges --oneline -n 20 "${prev_tag}..${target_sha}" | sed 's/^/- /' || true)"
+    if [[ -n "${changes_md}" ]]; then
+      notes="${notes}"$'\n\n'"#### What's Changed"$'\n'"${changes_md}"
+    fi
+  fi
 fi
 
 notes="${notes}"$'\n\n'"$(cat <<'EOF'

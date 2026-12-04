@@ -39,10 +39,14 @@ struct RemuxUpdaterSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Text("TrollStore installs directly in one tap. Otherwise download the IPA to re-sign with AltStore, SideStore, or ESign.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+                if !release.changelog.isEmpty {
+                    changelogCard(release.changelog)
+                } else {
+                    Text("TrollStore installs directly in one tap. Otherwise download the IPA to re-sign with AltStore, SideStore, or ESign.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
                 primaryButton("Install via TrollStore") {
                     updater.installViaTrollStore(release)
                 }
@@ -123,9 +127,42 @@ struct RemuxUpdaterSheet: View {
         }
         .padding(28)
         .frame(maxWidth: .infinity)
-        .presentationDetents([.height(360)])
+        .presentationDetents(sheetDetents)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("updater.sheet")
+    }
+
+    private var sheetDetents: Set<PresentationDetent> {
+        if case .available(let release) = updater.phase, !release.changelog.isEmpty {
+            return [.height(500), .large]
+        }
+        return [.height(360)]
+    }
+
+    private func changelogCard(_ lines: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("What's New")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text("•")
+                                .foregroundStyle(.secondary)
+                            Text(line)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .font(.caption)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 150)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func primaryButton(_ title: String, action: @escaping () -> Void) -> some View {
