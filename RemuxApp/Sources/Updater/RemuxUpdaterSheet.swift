@@ -81,17 +81,24 @@ struct RemuxUpdaterSheet: View {
                 }
                 doneButton
 
-            case .handedOff:
+            case .handedOff(let release):
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 44))
                     .foregroundStyle(.green)
                 VStack(spacing: 4) {
                     Text("Sent to TrollStore")
                         .font(.headline)
-                    Text("Finish the installation inside TrollStore.")
+                    Text("Finish installation in TrollStore. If TrollStore reports -1005, download the IPA here and share it to TrollStore.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
+                Button("Download IPA & Share to TrollStore") {
+                    updater.download(release)
+                }
+                .buttonStyle(.plain)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(Color.accentColor)
                 doneButton
 
             case .failed(let message):
@@ -178,6 +185,7 @@ private struct RemuxUpdateProgressRing: View {
 /// Self-contained Settings section wired via a single line in `TerminalSettingsView`.
 struct RemuxUpdateSettingsSection: View {
     @AppStorage(RemuxUpdater.autoCheckUpdatesKey) private var autoCheckUpdates = true
+    @AppStorage(RemuxUpdater.downloadMirrorPrefixKey) private var downloadMirrorPrefix = ""
     @ObservedObject private var updater = RemuxUpdater.shared
 
     var body: some View {
@@ -186,6 +194,12 @@ struct RemuxUpdateSettingsSection: View {
                 Toggle("Check for updates on launch", isOn: $autoCheckUpdates)
                     .tint(.accentColor)
                     .accessibilityIdentifier("settings.updates.auto-check")
+
+                TextField("Download mirror URL (optional)", text: $downloadMirrorPrefix)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("settings.updates.mirror")
 
                 Button {
                     updater.check(interactive: true)
@@ -198,7 +212,8 @@ struct RemuxUpdateSettingsSection: View {
             } footer: {
                 Text(
                     "Version \(RemuxReleaseChecker.currentDisplayVersion). "
-                        + "TrollStore supports one-tap in-app updates; other sideload tools can re-sign the downloaded IPA."
+                        + "TrollStore supports one-tap in-app updates; other sideload tools can re-sign the downloaded IPA. "
+                        + "If GitHub downloads fail with -1005, set a GitHub proxy prefix or use Download IPA and share to TrollStore."
                 )
             }
             .remuxAppListRowSurface()

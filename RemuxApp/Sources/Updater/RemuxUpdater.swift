@@ -10,6 +10,7 @@ import UIKit
 final class RemuxUpdater: NSObject, ObservableObject {
     static let shared = RemuxUpdater()
     static let autoCheckUpdatesKey = "remux.autoCheckUpdates"
+    static let downloadMirrorPrefixKey = "remux.downloadMirrorPrefix"
 
     enum Phase: Equatable {
         case idle
@@ -18,7 +19,7 @@ final class RemuxUpdater: NSObject, ObservableObject {
         case available(RemuxReleaseChecker.Release)
         case downloading(Double)
         case readyToInstall(URL)
-        case handedOff
+        case handedOff(RemuxReleaseChecker.Release)
         case failed(String)
     }
 
@@ -27,6 +28,7 @@ final class RemuxUpdater: NSObject, ObservableObject {
 
     private var hasCheckedOnLaunch = false
     private var checkTask: Task<Void, Never>?
+    private var downloadTaskHandle: Task<Void, Never>?
     private var activeSession: URLSession?
     private var activeDownloadTask: URLSessionDownloadTask?
 
@@ -75,7 +77,7 @@ final class RemuxUpdater: NSObject, ObservableObject {
                 return
             } catch {
                 guard !Task.isCancelled else { return }
-                phase = .failed(error.localizedDescription)
+                phase = .failed(Self.userFacingErrorMessage(for: error))
             }
         }
     }
@@ -87,8 +89,9 @@ final class RemuxUpdater: NSObject, ObservableObject {
             return
         }
 
-        let encoded = ipaURL.absoluteString
-            .addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ipaURL.absoluteString
+        let targetURL = resolvedDownloadURL(for: ipaURL)
+        let encoded = targetURL.absoluteString
+            .addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? targetURL.absoluteString
         guard let url = URL(string: "apple-magnifier://install?url=\(encoded)") else {
             phase = .failed("Could not construct TrollStore install link.")
             return
@@ -97,7 +100,7 @@ final class RemuxUpdater: NSObject, ObservableObject {
         UIApplication.shared.open(url) { [weak self] success in
             Task { @MainActor in
                 self?.phase = success
-                    ? .handedOff
+                    ? .handedOff(release)
                     : .failed("Could not open TrollStore. Use Download IPA to sideload manually.")
             }
         }
@@ -111,14 +114,19 @@ final class RemuxUpdater: NSObject, ObservableObject {
         }
 
         cancelDownload()
+        let targetURL = resolvedDownloadURL(for: ipaURL)
         let filename = Self.sanitizedFilename(for: release.tagName)
         let destinationURL = Self.documentsDirectoryURL().appendingPathComponent(filename)
         phase = .downloading(0)
 
-        Task { [weak self] in
+        downloadTaskHandle = Task { [weak self] in
             guard let self else { return }
             do {
-                let localURL = try await downloadIPA(from: ipaURL, to: destinationURL)
+                let localURL = try await downloadIPAWithRetry(from: targetURL, to: destinationURL)
+                guard !Task.isCancelled else {
+                    phase = .available(release)
+                    return
+                }
                 phase = .readyToInstall(localURL)
                 share(localURL)
             } catch is CancellationError {
@@ -126,12 +134,14 @@ final class RemuxUpdater: NSObject, ObservableObject {
             } catch let urlError as URLError where urlError.code == .cancelled {
                 phase = .available(release)
             } catch {
-                phase = .failed(error.localizedDescription)
+                phase = .failed(Self.userFacingErrorMessage(for: error))
             }
         }
     }
 
     func cancelDownload() {
+        downloadTaskHandle?.cancel()
+        downloadTaskHandle = nil
         activeDownloadTask?.cancel()
         activeDownloadTask = nil
         activeSession?.invalidateAndCancel()
@@ -170,8 +180,35 @@ final class RemuxUpdater: NSObject, ObservableObject {
         presenter.present(activity, animated: true)
     }
 
+    private func resolvedDownloadURL(for originalURL: URL) -> URL {
+        let prefix = UserDefaults.standard.string(forKey: Self.downloadMirrorPrefixKey) ?? ""
+        return RemuxReleaseChecker.mirroredURL(for: originalURL, mirrorPrefix: prefix)
+    }
+
+    private func downloadIPAWithRetry(from url: URL, to destinationURL: URL) async throws -> URL {
+        var lastError: Error?
+        for attempt in 0..<3 {
+            do {
+                return try await downloadIPA(from: url, to: destinationURL)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                throw urlError
+            } catch {
+                guard RemuxReleaseChecker.isTransientNetworkError(error), attempt < 2 else {
+                    throw error
+                }
+                lastError = error
+                phase = .downloading(0)
+                try await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+        throw lastError ?? URLError(.networkConnectionLost)
+    }
+
     private func downloadIPA(from url: URL, to destinationURL: URL) async throws -> URL {
-        try await withCheckedThrowingContinuation { continuation in
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { continuation in
             let delegate = DownloadDelegate(
                 destinationURL: destinationURL,
                 onProgress: { [weak self] fraction in
@@ -187,12 +224,23 @@ final class RemuxUpdater: NSObject, ObservableObject {
                     continuation.resume(with: result)
                 }
             )
-            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            let configuration = URLSessionConfiguration.default
+            configuration.timeoutIntervalForRequest = 30
+            configuration.timeoutIntervalForResource = 300
+            let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
             let task = session.downloadTask(with: url)
             self.activeSession = session
             self.activeDownloadTask = task
             task.resume()
         }
+    }
+
+    private static func userFacingErrorMessage(for error: Error) -> String {
+        if RemuxReleaseChecker.isTransientNetworkError(error) {
+            return "Network connection lost (\((error as NSError).code)) while downloading from GitHub. "
+                + "Enable proxy rules for release-assets.githubusercontent.com or set a Download Mirror in Settings → Updates."
+        }
+        return error.localizedDescription
     }
 
     private static var isRunningUnderTests: Bool {

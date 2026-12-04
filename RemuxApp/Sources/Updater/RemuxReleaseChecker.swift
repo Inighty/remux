@@ -121,12 +121,39 @@ enum RemuxReleaseChecker {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 15
 
-        let (data, response) = try await session.data(for: request)
-        if let httpResponse = response as? HTTPURLResponse,
-           !(200...299).contains(httpResponse.statusCode) {
-            throw CheckError.invalidHTTPStatus(httpResponse.statusCode)
+        var lastError: Error?
+        for attempt in 0..<3 {
+            do {
+                let (data, response) = try await session.data(for: request)
+                if let httpResponse = response as? HTTPURLResponse,
+                   !(200...299).contains(httpResponse.statusCode) {
+                    throw CheckError.invalidHTTPStatus(httpResponse.statusCode)
+                }
+                return try parseRelease(from: data)
+            } catch let urlError as URLError where isTransientNetworkError(urlError) && attempt < 2 {
+                lastError = urlError
+                try await Task.sleep(nanoseconds: 500_000_000)
+            }
         }
-        return try parseRelease(from: data)
+        throw lastError ?? CheckError.invalidPayload
+    }
+
+    static func isTransientNetworkError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        guard nsError.domain == NSURLErrorDomain else { return false }
+        return [
+            NSURLErrorNetworkConnectionLost, // -1005
+            NSURLErrorTimedOut,              // -1001
+            NSURLErrorNotConnectedToInternet // -1009
+        ].contains(nsError.code)
+    }
+
+    static func mirroredURL(for originalURL: URL, mirrorPrefix: String) -> URL {
+        let trimmed = mirrorPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return originalURL }
+        let withScheme = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        let normalized = withScheme.hasSuffix("/") ? withScheme : "\(withScheme)/"
+        return URL(string: normalized + originalURL.absoluteString) ?? originalURL
     }
 
     static func parseRelease(from data: Data) throws -> Release {

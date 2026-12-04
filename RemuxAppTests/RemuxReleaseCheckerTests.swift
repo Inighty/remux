@@ -50,4 +50,18 @@ final class RemuxReleaseCheckerTests: XCTestCase {
             "https://github.com/Inighty/remux/releases/download/v0.1.0-build.12/Remux.ipa"
         )
     }
+
+    func testMirroredURLRewritesReleaseAssetWhenConfigured() {
+        let original = URL(string: "https://github.com/Inighty/remux/releases/download/v0.1.0-build.13/Remux.ipa")!
+        XCTAssertEqual(RemuxReleaseChecker.mirroredURL(for: original, mirrorPrefix: ""), original)
+        XCTAssertEqual(RemuxReleaseChecker.mirroredURL(for: original, mirrorPrefix: "   "), original)
+        XCTAssertEqual(
+            RemuxReleaseChecker.mirroredURL(for: original, mirrorPrefix: "https://gh.example.com").absoluteString,
+            "https://gh.example.com/https://github.com/Inighty/remux/releases/download/v0.1.0-build.13/Remux.ipa"
+        )
+        XCTAssertEqual(
+            RemuxReleaseChecker.mirroredURL(for: original, mirrorPrefix: "gh.example.com/").absoluteString,
+            "https://gh.example.com/https://github.com/Inighty/remux/releases/download/v0.1.0-build.13/Remux.ipa"
+        )
+    }
 }
