@@ -50,11 +50,12 @@ printf '%s\n' "${notes}" > "${notes_file}"
 bash "${script_dir}/generate_altstore_source.sh" "${tag}" "${ipa_path}" "${notes_file}" > "${altstore_path}"
 
 gh release create "${tag}" "${ipa_path}" "${altstore_path}" \
+  --repo "${GITHUB_REPOSITORY}" \
   --title "${title}" \
   --notes-file "${notes_file}" \
   --target "${target_sha}" || {
     echo "Release ${tag} may already exist, uploading assets to existing release..."
-    gh release upload "${tag}" "${ipa_path}" "${altstore_path}" --clobber
+    gh release upload "${tag}" "${ipa_path}" "${altstore_path}" --repo "${GITHUB_REPOSITORY}" --clobber
   }
 
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then

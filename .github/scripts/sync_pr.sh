@@ -20,12 +20,14 @@ upsert_pr() {
   local pr_json
   pr_json="$(find_open_pr_json)"
   if [[ -z "${pr_json}" ]]; then
-    gh pr create \
+    if ! gh pr create \
       --repo "${GITHUB_REPOSITORY}" \
       --base main \
       --head "${SYNC_BRANCH}" \
       --title "${PR_TITLE}" \
-      --body-file "${body_file}"
+      --body-file "${body_file}"; then
+      echo "::notice::Could not auto-create PR for ${SYNC_BRANCH} (enable 'Allow GitHub Actions to create and approve pull requests' in repository Settings -> Actions -> General). Compare & open manually: https://github.com/${GITHUB_REPOSITORY}/compare/main...${SYNC_BRANCH}"
+    fi
   else
     local pr_number
     pr_number="$(printf '%s' "${pr_json}" | jq -r '.number')"

@@ -27,6 +27,7 @@ concurrency:
 env:
   UPSTREAM_REPO: h3nock/remux
   UPSTREAM_BRANCH: main
+  GH_REPO: ${{ github.repository }}
 
 jobs:
   check-merge:
@@ -272,6 +273,7 @@ jobs:
             exit 1
           fi
           git push origin HEAD:main
+          git remote remove upstream 2>/dev/null || true
 
       - name: Create GitHub Release
         id: release
@@ -316,7 +318,7 @@ jobs:
           bash .github/scripts/sync_pr.sh close "${RUNNER_TEMP}/sync-success.md" || true
 
       - name: Report build failure without modifying main
-        if: failure()
+        if: failure() && steps.push.outcome != 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HAS_SYNC_PAT: ${{ secrets.SYNC_PAT != '' }}
