@@ -2,8 +2,8 @@ name: Sync Upstream (Auto-Merge with Build Gate)
 
 on:
   schedule:
-    # Twice daily at 02:00 and 14:00 UTC (10:00 and 22:00 CST)
-    - cron: "0 2,14 * * *"
+    # Twice daily at 02:17 and 14:17 UTC (10:17 and 22:17 CST)
+    - cron: "17 2,14 * * *"
   workflow_dispatch:
     inputs:
       create_release:

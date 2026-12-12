@@ -6,6 +6,16 @@ on:
       - main
     tags:
       - "v*"
+    paths-ignore:
+      - "docs/**"
+      - "remux-site/**"
+      - "*.md"
+      - "LICENSE"
+      - ".github/FUNDING.yml"
+      - ".github/workflows/ci.yml"
+      - ".github/workflows/sync-upstream.yml"
+      - ".github/scripts/sync_issue.sh"
+      - ".github/scripts/sync_pr.sh"
   workflow_dispatch:
     inputs:
       create_release:
