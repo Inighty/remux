@@ -190,7 +190,7 @@ final class HerdrPaneProducer: HerdrPaneProducing {
         guard forms.count == 1, form.data_len <= maxCopyBytes,
               UnsafeRawBufferPointer(start: form.mime, count: form.mime_len).elementsEqual("text/plain".utf8)
         else { return nil }
-        return String(validating: UnsafeBufferPointer(start: form.data, count: form.data_len), as: UTF8.self)
+        return String.remuxValidatingUTF8(UnsafeBufferPointer(start: form.data, count: form.data_len))
     }
 
     func takeReplies() -> [UInt8] {

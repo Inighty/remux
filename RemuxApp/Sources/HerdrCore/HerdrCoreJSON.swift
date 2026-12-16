@@ -208,7 +208,7 @@ enum HerdrCoreJSON: Equatable, Sendable {
             var run = index
             func flush(upTo end: Int) throws(ParseError) {
                 guard run < end else { return }
-                guard let text = String(validating: bytes[run..<end], as: UTF8.self) else { throw failure }
+                guard let text = String.remuxValidatingUTF8(bytes[run..<end]) else { throw failure }
                 scalars.append(contentsOf: text.unicodeScalars)
             }
             while index < bytes.count {

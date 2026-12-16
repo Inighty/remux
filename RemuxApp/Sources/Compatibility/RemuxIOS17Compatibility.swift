@@ -1,5 +1,60 @@
+import Foundation
 import SwiftUI
 import UIKit
+
+/// iOS 17-compatible replacement for `Synchronization.Mutex` (which requires iOS 18.0+).
+final class RemuxMutex<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ initialValue: Value) {
+        value = initialValue
+    }
+
+    @discardableResult
+    func withLock<Result, E: Error>(_ body: (inout Value) throws(E) -> Result) throws(E) -> Result {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body(&value)
+    }
+}
+
+enum RemuxAtomicOrdering: Sendable {
+    case relaxed
+}
+
+/// iOS 17-compatible replacement for `Synchronization.Atomic<Bool>` (which requires iOS 18.0+).
+final class RemuxAtomicBool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool
+
+    init(_ initialValue: Bool) {
+        value = initialValue
+    }
+
+    func load(ordering _: RemuxAtomicOrdering) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func store(_ newValue: Bool, ordering _: RemuxAtomicOrdering) {
+        lock.lock()
+        defer { lock.unlock() }
+        value = newValue
+    }
+}
+
+extension String {
+    /// Strict UTF-8 validation helper compatible with iOS 17 (`String(validating:as:)` requires iOS 18.0+).
+    static func remuxValidatingUTF8<C: Collection>(_ bytes: C) -> String? where C.Element == UInt8 {
+        if #available(iOS 18.0, *) {
+            return String(validating: bytes, as: UTF8.self)
+        } else {
+            return String(bytes: bytes, encoding: .utf8)
+        }
+    }
+}
 
 /// Centralized iOS 17 compatibility View modifiers kept outside upstream source files
 /// to minimize merge conflicts when syncing upstream changes.

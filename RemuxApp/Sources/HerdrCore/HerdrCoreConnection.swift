@@ -1,5 +1,4 @@
 import Foundation
-import Synchronization
 
 /// Why a connection to core ended.
 enum HerdrCoreConnectionError: Error, Equatable, LocalizedError {
@@ -230,7 +229,7 @@ actor HerdrCoreConnection {
     private let now: @Sendable () -> ContinuousClock.Instant
     private let sleep: @Sendable (ContinuousClock.Instant) async throws -> Void
     private let onEnd: @Sendable (HerdrCoreConnectionError) -> Void
-    private nonisolated let outbox = Mutex(Outbox())
+    private nonisolated let outbox = RemuxMutex(Outbox())
     private nonisolated let writes: AsyncStream<Void>
     private nonisolated let wakeWriter: AsyncStream<Void>.Continuation
     private let encoder: JSONEncoder = {
@@ -258,7 +257,7 @@ actor HerdrCoreConnection {
     private var lastHeard: ContinuousClock.Instant
     /// Whether the app is in front, as `setAppActive` was last told: each time the actor takes it, it takes the
     /// newest, whatever order the calls reach it in.
-    private nonisolated let toldAppActive = Mutex(true)
+    private nonisolated let toldAppActive = RemuxMutex(true)
     private var appActive = true
 
     /// `onEnd` hears once why the connection ended, however it ended, once its bridge has closed.

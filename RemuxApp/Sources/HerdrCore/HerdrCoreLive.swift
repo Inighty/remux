@@ -1,5 +1,4 @@
 import Foundation
-import Synchronization
 
 /// A core's terminals and its layout document, kept current over one connection as Herdr's desktop keeps its own (app
 /// `window.rs`, its events loop; `mirror_sync.rs`), and the layout's edits and the seen turns of what a person looks
@@ -150,7 +149,7 @@ private actor Keeper {
     private nonisolated let wake: AsyncStream<Void>.Continuation
     /// The terminals a person is looking at, as last said: each share reads it, so the newest counts even before
     /// the keeper takes the wake that came with it.
-    nonisolated let sight = Mutex<Set<String>>([])
+    nonisolated let sight = RemuxMutex<Set<String>>([])
     /// Wakes the keeper to share for what a person looks at now; only the newest waits.
     nonisolated let lookAt: AsyncStream<Void>.Continuation
     private nonisolated let looks: AsyncStream<Void>

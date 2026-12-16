@@ -1,6 +1,5 @@
 import Foundation
 import GhosttyKit
-import Synchronization
 
 /// `terminal.attach`'s result in framed mode: the stream's channel, the terminal's record as core read it once the
 /// attach was in, and whether the stream takes AUTOMATIC_INPUT frames, absent from a core that has none.
@@ -184,10 +183,10 @@ actor HerdrCorePane: HerdrRendererHost {
     private let continuation: AsyncStream<Event>.Continuation
     private nonisolated let connection: HerdrCoreConnection
     /// The stream's channel while typing may go to it.
-    private nonisolated let route = Mutex<UInt32?>(nil)
-    private nonisolated let wanted: Mutex<Wanted>
+    private nonisolated let route = RemuxMutex<UInt32?>(nil)
+    private nonisolated let wanted: RemuxMutex<Wanted>
     /// The person allows programs to copy: read before each chunk is fed, as the desktop reads its setting.
-    private nonisolated let copies: Atomic<Bool>
+    private nonisolated let copies: RemuxAtomicBool
     private let makeProducer: ProducerFactory
     /// The connection's hello offers AUTOMATIC_INPUT frames.
     private let offersAutomaticInput: Bool
@@ -236,8 +235,8 @@ actor HerdrCorePane: HerdrRendererHost {
         self.connection = connection
         self.offersAutomaticInput = offersAutomaticInput
         self.address = address
-        wanted = Mutex(Wanted(geometry: geometry, display: display))
-        self.copies = Atomic(copies)
+        wanted = RemuxMutex(Wanted(geometry: geometry, display: display))
+        self.copies = RemuxAtomicBool(copies)
         self.display = display
         self.pictureLimit = pictureLimit
         self.makeProducer = makeProducer
