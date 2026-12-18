@@ -717,7 +717,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                 selectionBehavior: .ordered,
                 matching: .images
             )
-            .fileImporter(
+            .remuxFileImporter(
                 isPresented: $isAttachmentFileImporterPresented,
                 allowedContentTypes: [.item],
                 allowsMultipleSelection: true,
