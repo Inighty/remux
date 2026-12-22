@@ -1232,6 +1232,33 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         XCTAssertEqual(harness.recorder.takeStrings(), ["kill-window -t @0\n"])
     }
 
+    func testWindowCloseNotificationFromTmux38RemovesWindowAndUnblocksNextClose() async throws {
+        let topologyRecorder = ControllerTopologyRecorder()
+        let harness = try await readyController(
+            listWindowsBody: Self.twoSinglePaneWindows,
+            expectedPaneCount: 2,
+            callbacks: .init(onTopology: { topologyRecorder.append($0) })
+        )
+        topologyRecorder.clear()
+        var nextCommandNumber = harness.nextCommandNumber
+
+        harness.controller.requestCloseWindow(windowID: 1)
+        await drain(harness.controller)
+        XCTAssertEqual(harness.recorder.takeStrings(), ["kill-window -t @1\n"])
+
+        harness.controller.pump(Data(responseBlock(commandNumber: &nextCommandNumber).utf8))
+        await drain(harness.controller)
+        harness.controller.pump(Data("%window-close @1\n".utf8))
+        await drain(harness.controller)
+
+        let topology = try XCTUnwrap(topologyRecorder.latest)
+        XCTAssertEqual(topology.windows.map(\.id), [0])
+
+        harness.controller.requestCloseWindow(windowID: 0)
+        await drain(harness.controller)
+        XCTAssertEqual(harness.recorder.takeStrings(), ["kill-window -t @0\n"])
+    }
+
     func testZoomDuringInitialHydrationDoesNotQueueExtraCommands() async throws {
         let harness = try await hydratingController(
             listWindowsBody: Self.twoPaneUnzoomedWindow,

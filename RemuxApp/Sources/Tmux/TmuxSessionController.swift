@@ -241,6 +241,7 @@ final class TmuxSessionController: @unchecked Sendable {
     private var zoomsInFlight: [TmuxWindowID: ZoomInFlight] = [:]
     private var didQueryZoomMarks = false
     private var client: ghostty_tmux_client_t?
+    private var inboundNormalizer = TmuxControlInboundNormalizer()
     private var state: SessionState = .detached(nil)
     private var topology: TopologySnapshot?
     private var clientSize: ClientSize?
@@ -431,6 +432,7 @@ final class TmuxSessionController: @unchecked Sendable {
                 assert(result == GHOSTTY_TMUX_RESULT_OK, "ghostty_tmux_client_free failed: \(result)")
             }
             client = nil
+            inboundNormalizer.reset()
             DispatchQueue.main.async(execute: completion)
         }
     }
@@ -440,7 +442,9 @@ final class TmuxSessionController: @unchecked Sendable {
         queue.async { [self, data] in
             guard let client, !shuttingDown else { return }
             let applyStart = GhosttyRuntimeTrace.perfEnabled ? GhosttyRuntimeTrace.nowNanos() : 0
-            let result = data.withUnsafeBytes { bytes in
+            let normalized = inboundNormalizer.normalize(data)
+            guard !normalized.isEmpty else { return }
+            let result = normalized.withUnsafeBytes { bytes in
                 ghostty_tmux_client_feed(
                     client,
                     bytes.bindMemory(to: UInt8.self).baseAddress,
